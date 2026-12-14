@@ -4,6 +4,10 @@ MODEL ?= /home/isaacb/Syntara/models/syntara-draft-0.5b-q8_0.gguf
 
 .PHONY: help setup llama test gate bench dev ui-install ui-dev ui-build clean
 
+# NOTE: bench/dev/ui-* target files arrive in Tasks 9, 12 and 17. They are listed here so the
+# command surface is fixed early; until then those targets fail with "no such file", which is
+# expected and not a defect.
+
 help:
 	@echo "setup       create .venv and install dependencies"
 	@echo "llama       fetch/verify the pinned llama.cpp b6500 bundle"

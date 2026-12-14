@@ -13,11 +13,9 @@ dependencies = [
     "httpx==0.29.0",
 ]
 
-[dependency-groups]
-dev = ["pytest==9.2.0"]
-
 [tool.uv]
 # The project is not a distributable package; uv must not try to build/install it.
+# Dependencies live in requirements.txt (single source of truth for `uv pip install -r`).
 package = false
 
 [tool.pytest.ini_options]

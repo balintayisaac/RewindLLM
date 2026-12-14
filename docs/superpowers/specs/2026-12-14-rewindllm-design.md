@@ -216,8 +216,9 @@ goes through `np.ctypeslib.as_array(ptr, shape=(n_vocab,))` and NumPy reductions
 **7.2 All structs are byte-asserted.** `sizeof`/`offsetof` for `llama_batch` (56),
 `llama_model_params` (72), `llama_context_params` (120), `llama_token_data` (12),
 `llama_token_data_array` (32), `llama_sampler_chain_params` (1) are verified against a gcc-compiled
-probe in `tests/test_abi.py`. If someone swaps the `.so`, the suite fails loudly instead of silently
-corrupting memory.
+probe in `tests/test_abi.py`, and the binding layer re-asserts the same numbers at import. Binary
+identity is pinned separately: `scripts/fetch_llama.sh` verifies the zip sha256 *and* the resulting
+`libllama.so` and `llama.h` digests, so a swapped `.so` fails the setup rather than the ABI test.
 
 **7.3 Bytes, not assumptions.** `token_text` is produced by `llama_token_to_piece` and kept as raw
 bytes alongside the decoded string; the UI shows `repr()` when the piece is not valid UTF-8.

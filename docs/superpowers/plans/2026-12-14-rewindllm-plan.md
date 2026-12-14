@@ -103,7 +103,7 @@ def test_struct_sizes(probe_output):
     assert probe_output["sizeof llama_model_params"] == 72
 ```
 
-`probe_output` fixture compiles `tools/abi_probe.c` with `gcc -I<include> -o <tmp>/abi` and parses it; `pytest.skip` if `gcc` missing.
+`probe_output` fixture compiles `tools/abi_probe.c` with `gcc -I<include> -o <tmp>/abi` and parses it; if `gcc` is missing it **fails with an instruction** (`pytest.fail`), never skips — checklist rule T2.
 
 - [ ] **Step 3: Run it, expect failure** — `uv run pytest tests/test_abi.py -v` → FAIL (`fetch_llama.sh` not run yet, headers missing).
 
@@ -400,11 +400,13 @@ def test_three_forks_are_independent(session, tree, kv, pool):
 
 **Files:** Create `tests/test_ws_client.py`
 
-- [ ] **Step 1: Write the gate test** using a real `uvicorn.Server` on port 0 in a thread:
+- [ ] **Step 1: Write the gate test** using a real `uvicorn.Server` on port 0 in a thread. Keep it a **synchronous** pytest function that calls `asyncio.run(...)` on the whole scenario: no `pytest-asyncio` dependency, and no event-loop fixture to fight.
 
 ```python
-@pytest.mark.asyncio
-async def test_step_then_pause_then_fork(server):
+def test_step_then_pause_then_fork(server):
+    asyncio.run(_scenario(server))
+
+async def _scenario(server):
     async with websockets.connect(f"ws://127.0.0.1:{server.port}/sessions/{sid}/stream") as ws:
         await ws.send(json.dumps({"op": "start", "args": {"max_tokens": 50}}))
         nodes = []

@@ -1,11 +1,16 @@
-"""KV manager gate: snapshots, sub-millisecond restore, and the resume contract.
+"""KV manager gate: real restore, blob identity, provenance and the resume contract.
 
 Every number here was measured on ``syntara-draft-0.5b-q8_0.gguf`` (24 layers,
 2 KV heads, head_dim 64, vocab 151,936). The contract under test is design §6:
 a ``llama_state_seq`` blob carries KV cells but **no logits**, so ``restore`` is
-the cheap part (~0.06 ms) and ``resume`` pays exactly one forward pass to rebuild
-the logits (~44–84 ms at 0.5B) — and those logits must be bitwise identical to
-the ones seen when that token was originally decoded.
+the cheap part (~0.07 ms) and ``resume`` pays one forward pass to rebuild the
+logits (~44–84 ms at 0.5B) — and those logits must be bitwise identical to the
+ones seen when that token was originally decoded.
+
+The first version of this file only ever restored into a sequence that still
+held the cells it was "restoring", so a resident restore that silently did
+nothing passed every test. ``test_restore_into_wiped_sequence`` exists so that
+bug class cannot come back: upstream ``seq_rm(seq, 0, -1)`` before restoring.
 
 Nothing here iterates the vocabulary, and there is exactly one ``Model`` for the
 whole module (this box has ~1–2 GB free and is swapping).
@@ -26,6 +31,7 @@ from engine.kv_manager import (
     SeqPool,
     available_ram_bytes,
     ceiling_bytes,
+    context_fingerprint,
     effective_ctx,
     measure_kv_bytes_per_token,
     predict_kv_bytes_per_token,
@@ -68,16 +74,40 @@ def _decode(ctx: Context, n: int, start: int = 0, seq_id: int = 0) -> None:
     ctx.decode(TOKENS[start:start + n], start, seq_id)
 
 
+def _pristine(ctx: Context) -> int:
+    """An untouched sequence's blob size (20 B at n_seq_max=4, 36 B at 8)."""
+    return ctx.seq_get_size(ctx.n_seq_max - 1)
+
+
 def test_snapshot_roundtrip(ctx: Context, kv: KVManager) -> None:
     _decode(ctx, 20)
     logits_at_19 = ctx.last_logits().copy()
     blob = kv.snapshot(0, 19)
     assert blob.raw_bytes == ctx.seq_get_size(0) > 20
+    assert blob.n_tokens == 20
+    assert blob.epoch == 0
+    assert blob.fingerprint == kv.fingerprint
+    assert 0.0 <= blob.created_ms < 1000.0
     _decode(ctx, 5, start=20)                       # scribble the KV
     kv_ms = kv.restore(0, blob)
     assert isinstance(kv_ms, float)
     assert ctx.seq_get_size(0) == blob.raw_bytes
     assert np.array_equal(kv.resume(0, blob, TOKENS[19], 19), logits_at_19)
+
+
+def test_restore_into_wiped_sequence(ctx: Context, kv: KVManager) -> None:
+    """The test whose absence let a no-op restore through: wipe before restoring."""
+    _decode(ctx, 25)
+    logits_at_24 = ctx.last_logits().copy()
+    blob = kv.snapshot(0, 24)
+    ctx.seq_rm(0, 0, -1)
+    assert ctx.seq_get_size(0) == _pristine(ctx), "sequence was not actually wiped"
+    kv.restore(0, blob)
+    assert ctx.seq_get_size(0) == blob.raw_bytes, "restore() did not put the cells back"
+    resumed = kv.resume(0, blob, TOKENS[24], 24)
+    diff = int(np.count_nonzero(resumed != logits_at_24))
+    print(f"\nwiped-sequence restore: {diff} of {resumed.size} floats differ")
+    assert np.array_equal(resumed, logits_at_24), f"{diff} floats differ after restore"
 
 
 def test_blob_size_per_token(ctx: Context, kv: KVManager) -> None:
@@ -94,18 +124,25 @@ def test_restore_under_15ms(ctx: Context, kv: KVManager) -> None:
     _decode(ctx, 5, start=32)
     samples = [kv.restore(0, blob) for _ in range(20)]
     median, worst = statistics.median(samples), max(samples)
-    print(f"\nrestore: median {median * 1e3:.3f} ms, max {worst * 1e3:.3f} ms")
+    print(f"\nrestore (live hit): median {median * 1e3:.3f} ms, max {worst * 1e3:.3f} ms")
     assert median < 0.015
 
 
-def test_lz4_framing_not_compression(ctx: Context, kv: KVManager) -> None:
-    _decode(ctx, 32)
-    blob = kv.snapshot(0, 31)
-    assert blob.data is not None
-    ratio = blob.raw_bytes / len(blob.data)
-    print(f"\nLZ4 framing: {blob.raw_bytes:,} B -> {len(blob.data):,} B = {ratio:.4f}x")
-    # Framing/integrity only: LZ4 on fp16 KV buys ~1.025x, never a memory lever.
-    assert 1.0 < ratio < 1.15
+def test_lz4_framing_not_compression(ctx: Context, tmp_path: Path) -> None:
+    # Compression happens only on the way to disk now, so measure the spill file.
+    manager = KVManager(ctx, budget_bytes=64 * 1024, spill_dir=tmp_path / "lz4")
+    try:
+        _decode(ctx, 32)
+        blob = manager.snapshot(0, 31)
+        manager.enforce_budget()
+        assert blob.disk_path is not None and blob.disk_path.exists()
+        on_disk = len(blob.disk_path.read_bytes())
+        ratio = blob.raw_bytes / on_disk
+        print(f"\nLZ4 frame on disk: {blob.raw_bytes:,} B raw -> {on_disk:,} B = {ratio:.4f}x")
+        # Framing/integrity only: LZ4 on fp16 KV is not a memory lever.
+        assert 1.0 < ratio < 1.15
+    finally:
+        manager.close()
 
 
 def test_budget_evicts_and_spills(ctx: Context, tmp_path: Path) -> None:
@@ -171,13 +208,19 @@ def test_measured_overrides_predicted() -> None:
     predicted = 12_288
     measured = predicted // 4                        # an MLA-like blob 4x smaller
     log: list[str] = []
-    bpt = resolve_bpt(predicted, measured, log=log.append)
+    bpt = resolve_bpt(predicted, measured, log=log.append, fingerprint="model-a")
     assert bpt == measured
     assert log and "predicted=12288" in log[0] and "measured=3072" in log[0]
     assert snapshot_every_default(bpt, 512, BUDGET) == 2
     assert snapshot_every_default(predicted, 512, BUDGET) == 6
     assert resolve_bpt(predicted, None) == predicted  # no measurement -> predict
     assert len(log) == 1                             # divergence logged once per model
+    # A second model instance must log its own divergence, not inherit model-a's flag.
+    other: list[str] = []
+    resolve_bpt(predicted, measured, log=other.append, fingerprint="model-b")
+    assert len(other) == 1
+    resolve_bpt(predicted, measured, log=other.append, fingerprint="model-b")
+    assert len(other) == 1                           # but only once for model-b
 
 
 def test_snapshot_every_defaults() -> None:
@@ -278,6 +321,153 @@ def test_duplicate_snapshot_does_not_duplicate_memory(ctx: Context, kv: KVManage
     assert st.count == 1
     assert st.live_bytes == live
     assert st.hits > hits
+
+
+def test_pooled_seq_reuse_does_not_inherit_kv(ctx: Context, tmp_path: Path) -> None:
+    """A reused pooled seq is a new branch: its snapshots must be new blobs."""
+    pool = SeqPool(ctx.n_seq_max, ctx=ctx)
+    manager = KVManager(ctx, pool=pool, spill_dir=tmp_path / "pool")
+    try:
+        seq = pool.acquire()
+        _decode(ctx, 16, seq_id=seq)
+        logits_a = ctx.last_logits().copy()
+        first = manager.snapshot(seq, 15)
+        pool.release(seq)                            # wipe + epoch bump
+        assert ctx.seq_get_size(seq) == _pristine(ctx), "release() did not wipe the seq"
+        again = pool.acquire()
+        assert again == seq and pool.epoch(seq) == first.epoch + 1
+        ctx.decode(OTHER[:16], 0, seq)
+        logits_b = ctx.last_logits().copy()
+        second = manager.snapshot(seq, 15)
+        print(f"\nepoch 0 blob {first.blob_id!r}, epoch 1 blob {second.blob_id!r}")
+        assert first.blob_id != second.blob_id
+        assert first.epoch == 0 and second.epoch == 1
+        assert first.data != second.data, "the new epoch inherited the old branch's KV"
+        assert manager.stats().count == 2
+        assert not np.array_equal(logits_a, logits_b)
+        ctx.decode(OTHER[16:20], 16, seq)
+        assert np.array_equal(manager.resume(seq, second, OTHER[15], 15), logits_b)
+    finally:
+        manager.close()
+
+
+def test_truncated_blob_rejected(ctx: Context, tmp_path: Path) -> None:
+    resident = KVManager(ctx, spill_dir=tmp_path / "trunc")
+    spilled = KVManager(ctx, budget_bytes=64 * 1024, spill_dir=tmp_path / "trunc-disk")
+    try:
+        _decode(ctx, 20)
+        blob = resident.snapshot(0, 19)
+        size = ctx.seq_get_size(0)
+        good = blob.data
+        assert good is not None
+        blob.data = good[:-1000]                     # resident path, shortened
+        with pytest.raises(RuntimeError, match="truncated|expected"):
+            resident.restore(0, blob)
+        assert ctx.seq_get_size(0) == size, "a rejected blob still touched the sequence"
+        blob.data = good
+        disk_blob = spilled.snapshot(0, 19)           # auto-spilled: > 64 KB budget
+        assert disk_blob.disk_path is not None
+        payload = disk_blob.disk_path.read_bytes()
+        disk_blob.disk_path.write_bytes(payload[:-1000])   # disk path, shortened
+        with pytest.raises(RuntimeError):
+            spilled.restore(0, disk_blob)
+        assert ctx.seq_get_size(0) == size
+    finally:
+        resident.close()
+        spilled.close()
+
+
+def test_foreign_blob_rejected(ctx: Context, kv: KVManager, model: Model,
+                               tmp_path: Path) -> None:
+    """A blob is valid only for the model, n_ctx and n_seq_max it came from."""
+    other_ctx = Context(model, n_ctx=128, n_batch=64, n_ubatch=64, n_seq_max=4)
+    narrow_ctx = Context(model, n_ctx=256, n_batch=64, n_ubatch=64, n_seq_max=2)
+    try:
+        foreign = KVManager(other_ctx, spill_dir=tmp_path / "foreign")
+        narrow = KVManager(narrow_ctx, spill_dir=tmp_path / "narrow")
+        try:
+            other_ctx.decode(TOKENS[:20], 0, 0)
+            blob = foreign.snapshot(0, 19)
+            assert blob.fingerprint == foreign.fingerprint
+            assert foreign.fingerprint != kv.fingerprint       # different n_ctx
+            assert narrow.fingerprint != kv.fingerprint        # different n_seq_max
+            assert context_fingerprint(ctx) == kv.fingerprint   # derived, not random
+            _decode(ctx, 20)
+            logits = ctx.last_logits().copy()
+            size = ctx.seq_get_size(0)
+            with pytest.raises(ValueError, match="fingerprint"):
+                kv.restore(0, blob)
+            with pytest.raises(ValueError, match="fingerprint"):
+                kv.resume(0, blob, TOKENS[19], 19)
+            assert ctx.seq_get_size(0) == size, "a rejected blob touched the sequence"
+            ctx.seq_rm(0, 19, -1)
+            ctx.decode([TOKENS[19]], 19, 0)
+            assert np.array_equal(ctx.last_logits(), logits)
+            # Same model and dims, deliberately tampered provenance: the check, not
+            # llama.cpp's own n_ctx validation, is what must reject it.
+            blob.fingerprint = "0000000000000000"
+            with pytest.raises(ValueError, match="fingerprint"):
+                kv.restore(0, blob)
+            assert ctx.seq_get_size(0) == size
+        finally:
+            foreign.close()
+            narrow.close()
+    finally:
+        other_ctx.close()
+        narrow_ctx.close()
+
+
+def test_snapshot_rejects_tail(ctx: Context, kv: KVManager) -> None:
+    """snapshot(seq, pos) is a prefix contract, not "whatever the seq holds"."""
+    _decode(ctx, 32)
+    with pytest.raises(ValueError, match="beyond upto_pos"):
+        kv.snapshot(0, 15)
+    blob = kv.snapshot(0, 31)
+    assert blob.n_tokens == 32
+
+
+def test_disk_cap_drops_lru(ctx: Context, tmp_path: Path) -> None:
+    manager = KVManager(ctx, budget_bytes=64 * 1024, max_disk_bytes=300_000,
+                        spill_dir=tmp_path / "cap")
+    try:
+        _decode(ctx, 16)
+        first = manager.snapshot(0, 15)              # ~197 KB payload
+        _decode(ctx, 8, start=16)
+        second = manager.snapshot(0, 23)             # ~296 KB payload
+        st = manager.stats()
+        files = sorted(p.name for p in (tmp_path / "cap").glob("*.lz4"))
+        print(f"\ndisk cap: {st}; files={files}")
+        assert st.disk_capped >= 1
+        assert st.disk_bytes <= 300_000
+        assert manager.get(first.blob_id) is None, "the LRU disk blob should be gone"
+        assert manager.get(second.blob_id) is second
+    finally:
+        manager.close()
+
+
+def test_get_and_restore_by_id(ctx: Context, kv: KVManager) -> None:
+    _decode(ctx, 20)
+    logits = ctx.last_logits().copy()
+    blob = kv.snapshot(0, 19)
+    assert kv.get(blob.blob_id) is blob
+    assert kv.get("no-such-blob") is None
+    _decode(ctx, 5, start=20)
+    assert np.array_equal(kv.resume(0, blob, TOKENS[19], 19), logits)
+    _decode(ctx, 5, start=20)
+    kv.restore_by_id(0, blob.blob_id)
+    with pytest.raises(KeyError):
+        kv.restore_by_id(0, "no-such-blob")
+
+
+def test_stats_reset_on_close(ctx: Context, tmp_path: Path) -> None:
+    manager = KVManager(ctx, budget_bytes=64 * 1024, spill_dir=tmp_path / "reset")
+    _decode(ctx, 16)
+    manager.snapshot(0, 15)
+    assert manager.stats().evictions > 0
+    manager.close()
+    st = manager.stats()
+    assert (st.count, st.live_bytes, st.disk_bytes) == (0, 0, 0)
+    assert (st.evictions, st.hits, st.disk_capped) == (0, 0, 0)
 
 
 def test_measure_rejects_short_sequence(ctx: Context) -> None:

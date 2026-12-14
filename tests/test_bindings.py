@@ -121,6 +121,19 @@ def test_seq_rm_and_blob_roundtrip(model: Model) -> None:
         ctx.close()
 
 
+def test_seq_set_data_rejects_truncated_buffer(ctx: Context) -> None:
+    """A short write from llama.cpp must raise, never be silently ignored.
+
+    `llama_state_seq_set_data` returns the number of bytes consumed and returns 0
+    for a truncated buffer. Discarding that return value hid a restore that did
+    nothing at all (Task 3 review, BLOCKING 1).
+    """
+    ctx.decode([11 + (i % 40) for i in range(16)], 0, 0)
+    blob = ctx.seq_get_data(0)
+    with pytest.raises(RuntimeError, match="truncated"):
+        ctx.seq_set_data(blob[:-1000], 1)
+
+
 def test_context_close_is_idempotent_and_frees(model: Model) -> None:
     ctx = Context(model, n_ctx=64)
     ctx.decode([11], 0, 0)

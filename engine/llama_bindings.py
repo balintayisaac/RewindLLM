@@ -149,6 +149,7 @@ _SIGS: dict[str, tuple[list[Any], Any]] = {
     "llama_model_meta_count": ([vp], i32),
     "llama_model_meta_key_by_index": ([vp, i32, cp, sz], i32),
     "llama_model_meta_val_str_by_index": ([vp, i32, cp, sz], i32),
+    "llama_print_system_info": ([], cp),
     "llama_model_get_vocab": ([vp], vp),
     "llama_model_n_ctx_train": ([vp], i32), "llama_model_n_embd": ([vp], i32),
     "llama_model_n_layer": ([vp], i32), "llama_model_n_head": ([vp], i32),
@@ -215,6 +216,23 @@ def load_libraries(lib_dir: Path) -> None:
 def _ensure_loaded() -> None:
     if _LOADED_FROM is None:
         load_libraries(DEFAULT_LIB_DIR)
+
+
+_LIB_INFO: str | None = None
+
+
+def library_info() -> str:
+    """``llama_print_system_info()`` — the loaded library's build/runtime banner.
+
+    Part of the KV blob fingerprint: a swapped or differently-built `.so` can
+    change numerics without changing the model file.
+    """
+    global _LIB_INFO
+    _ensure_loaded()
+    if _LIB_INFO is None:
+        raw = _L.llama_print_system_info()
+        _LIB_INFO = raw.decode("utf-8", errors="replace") if raw else ""
+    return _LIB_INFO
 
 
 def _read_string(read: Any, what: str, size: int = 4096) -> str:
@@ -388,6 +406,7 @@ class Context:
         if n_batch <= 0 or n_ubatch <= 0 or n_batch < n_ubatch:
             raise ValueError(f"invalid batch sizes: n_batch={n_batch} n_ubatch={n_ubatch}")
         self._model, self._n_batch = model, int(n_batch)   # keeps model + vocab alive
+        self._n_ctx, self._n_seq_max = int(n_ctx), int(n_seq_max)
         self._n_vocab = model.vocab.n_tokens
         self._ctx = self._mem = self._batch = None
         self._has_logits = False
@@ -415,6 +434,19 @@ class Context:
         if not self._model._ptr:
             raise RuntimeError("Context's Model was closed before the Context")
         return self._ctx
+
+    @property
+    def model(self) -> Model:
+        """The model this context was built from (dims come from its C API)."""
+        return self._model
+
+    @property
+    def n_ctx(self) -> int:
+        return self._n_ctx
+
+    @property
+    def n_seq_max(self) -> int:
+        return self._n_seq_max
 
     def decode(self, tokens: Sequence[int], pos0: int, seq_id: int,
                logits_last: bool = True) -> None:
@@ -482,7 +514,14 @@ class Context:
         if not data:
             raise ValueError("seq_set_data() requires a non-empty blob")
         arr = (u8 * len(data)).from_buffer_copy(data)
-        return int(_L.llama_state_seq_set_data(self._h(), arr, len(data), int(seq_id)))
+        written = int(_L.llama_state_seq_set_data(self._h(), arr, len(data), int(seq_id)))
+        if written != len(data):
+            # llama.cpp returns 0 for a truncated frame; ignoring that return value
+            # made a whole-restore a silent no-op (Task 3 review, BLOCKING 1).
+            raise RuntimeError(
+                f"llama_state_seq_set_data wrote {written} of {len(data)} bytes into seq "
+                f"{seq_id}: truncated/corrupt state blob or a version mismatch")
+        return written
 
     def close(self) -> None:
         batch, self._batch = self._batch, None

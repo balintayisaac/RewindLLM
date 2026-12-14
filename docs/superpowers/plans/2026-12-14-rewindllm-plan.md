@@ -180,17 +180,30 @@ Downloads `https://github.com/ggml-org/llama.cpp/releases/download/b6500/llama-b
 - Produces:
   ```python
   @dataclass
-  class KVBlob: blob_id: str; seq_id: int; upto_pos: int; n_tokens: int; data: bytes  # LZ4 frame
-                raw_bytes: int; created_ms: float
-  class SeqPool(n_seq_max: int): acquire() -> int; release(seq: int); live() -> list[int]
+  class KVBlob: blob_id: str; seq_id: int; upto_pos: int; raw_bytes: int
+                data: bytes | None      # RAW state bytes; None == disk-only
+                disk_path: Path | None; pins: int; last_used: float
+                epoch: int; lineage: str; fingerprint: str
+                n_tokens: int; snapshot_ms: float   # snapshot_ms is a COST, not a timestamp
+  class SeqPool(n_seq_max: int, ctx: Context):   # ctx required: release() must wipe
+      acquire() -> int; release(seq: int); live() -> list[int]
+      epoch(seq: int) -> int; lineage(seq: int) -> str; set_lineage(seq: int, lineage: str)
   @dataclass
   class SnapshotStats: count: int; live_bytes: int; disk_bytes: int; evictions: int; hits: int
-  class KVManager(ctx: Context, budget_bytes: int = 512*2**20, spill_dir: Path = Path(".rewind/snapshots")):
+                       disk_capped: int
+  class KVManager(ctx: Context, budget_bytes: int = 512*2**20,
+                  spill_dir: Path = Path(".rewind/snapshots"), pool: SeqPool | None = None,
+                  max_disk_bytes: int = 2*2**30, fingerprint: str | None = None,
+                  bytes_per_token: int | None = None):   # measured bpt overrides the predictor
       snapshot(seq_id: int, upto_pos: int) -> KVBlob
       restore(seq_id: int, blob: KVBlob) -> float           # seconds; seq_rm + set_data
       resume(seq_id: int, blob: KVBlob, last_token: int, last_pos: int) -> np.ndarray  # restore + 1 fwd -> logits
-      drop(blob_id: str); stats() -> SnapshotStats; enforce_budget()
+      get(blob_id: str) -> KVBlob | None
+      restore_by_id(seq_id: int, blob_id: str) -> float
+      resume_by_id(seq_id: int, blob_id: str, last_token: int, last_pos: int) -> np.ndarray
+      drop(blob_id: str); stats() -> SnapshotStats; enforce_budget(); close()
       pin(blob_id: str) / unpin(blob_id: str)               # visible-path refcount blocks eviction
+      .fingerprint -> str          # sha256[:16] over model source+desc+dims+n_ctx+n_seq_max+build
   def predict_kv_bytes_per_token(n_layer: int, n_head_kv: int, head_dim: int) -> int   # pure
   def effective_ctx(n_ctx: int, n_swa: int) -> int                                   # SWA cap
   def measure_kv_bytes_per_token(ctx: Context, seq_id: int, n_tokens: int) -> int     # state_seq_get_size
@@ -200,7 +213,9 @@ Downloads `https://github.com/ggml-org/llama.cpp/releases/download/b6500/llama-b
 
 - [ ] **Step 1: Failing tests** — `test_snapshot_roundtrip` (decode 20 tokens, snapshot, scribble KV by decoding 5 more, restore, next logits equal the snapshot-time logits within `np.array_equal` after rebuilding), `test_blob_size_per_token` (**measured**: 32 tokens → 394,204 B raw = 12,318 B/token, i.e. predicted 12,288 + a 30 B header; assert 12,000–12,500 B/token), `test_restore_under_15ms` (loop 20 restores, assert median < 0.015 s — **measured 0.06 ms median, 0.24 ms max**, so this passes with three orders of magnitude to spare), `test_lz4_framing_not_compression` (**measured reality**: LZ4 buys only ~1.025× on fp16 KV — 394,204 B → 384,769 B at level 1, 384,391 B at level 3 — so assert `1.0 < raw/compressed < 1.15` and print the ratio; the design deliberately does not claim compression as a memory lever), `test_budget_evicts_and_spills` (budget 64 KB → evictions > 0 and a file exists in spill dir), `test_seqpool_exhaustion` (acquire 8 ok, 9th raises `RuntimeError`), `test_kv_bytes_formula_matches_measured` (for the 0.5B at **32 tokens**: `predict_kv_bytes_per_token(model.n_layer, model.n_head_kv, model.head_dim)` == `measure_kv_bytes_per_token(ctx, seq, n_tokens)` ± 32 B), `test_predict_pure_dims` (24×2×64 → 12,288; 36×8×128 → 147,456; a Gemma-like 42×2×256 with `n_swa=4096` → `effective_ctx(8192, 4096) == 4096`), `test_measured_overrides_predicted` (fake blob 4× smaller than predicted → `snapshot_every_default` uses the measured value, and the divergence is logged), `test_snapshot_every_defaults` (measured from the corrected prefix-cost formula at a 512 MiB budget: 0.5B/64 → 1; 0.5B/512 → 6; 7B/512 → 28; 4B/512 → 72 → capped 64 with a warning; 4B/2048 → capped 64 with the "full path cannot be resident" warning), `test_pinned_blob_not_evicted` (pin the oldest blob, blow the budget, assert it survives and the eviction count matches).
 - [ ] **Step 2: Run** — FAIL.
-- [ ] **Step 3: Implement.** `snapshot` = `seq_get_size` → `seq_get_data` → `lz4.frame.compress(data, compression_level=1)`. `restore` = `seq_rm(seq, blob.upto_pos+1, -1)` → `seq_set_data` → record `io_ms`. `resume` = `restore` then `seq_rm(seq, last_pos, -1)`, `ctx.decode([last_token], last_pos, seq)` (single-element token list), and return logits. LRU order kept as an `OrderedDict[blob_id, KVBlob]`; spill writes `<blob_id>.lz4` and keeps a disk-only entry whose `data` is loaded lazily on `restore`. `pin`/`unpin` bump a counter in `_pins`; `enforce_budget` skips any blob with `pins > 0` and, if that still leaves the budget blown, raises `MemoryBudgetError` rather than evicting a pinned blob. `predict_kv_bytes_per_token` is a pure function of three ints; `measure_kv_bytes_per_token` divides `llama_state_seq_get_size(ctx, seq)` by `n_tokens` and is the **authority** — the session caches it and uses it for both policies, logging the predicted/measured delta once per model (that delta is how an MLA model, whose compressed latent KV the formula overestimates, gets the right ceiling without a per-architecture branch). **State blobs always carry a header**, measured: 20 B for a pristine seq, 616 B at `n_ctx=256` with 1 token, ~1.4 KB at `n_ctx=1024` with 68 tokens — so measure at `n_tokens ≥ 16` (below that the header dominates and the per-token figure is inflated); the ±32 B formula test is therefore specified at 16+ tokens, not 1. Architecture dims come from `Model`'s C-API accessors, never from `meta` strings, because `meta` keys differ across exporters.
+- [ ] **Step 3: Implement.** `snapshot` = two-sided bound check → `seq_get_data` → store **raw** bytes in `KVBlob.data`. `restore` = length check → `seq_rm(seq, blob.upto_pos+1, -1)` → `seq_set_data` → set the lease's `lineage` **after** the C call succeeds → record elapsed. `resume` = `restore` then `seq_rm(seq, last_pos, -1)`, `ctx.decode([last_token], last_pos, seq)` (single-element token list), and return logits. LRU order kept as an `OrderedDict[blob_id, KVBlob]`; **LZ4 exists only in the spill file** (`lz4.frame.compress` on write, decompress in exactly one place on reload, file unlinked afterwards) — keeping a frame in `data` and handing it to `seq_set_data` is the defect this task exists to avoid, since `seq_set_data` then returns 0 and the restore silently does nothing. `Context.seq_set_data` therefore **raises** when the returned byte count differs from `len(buf)`; that raise is the guard, not a post-hoc assertion in the manager.
+
+Blob ids must identify cells, not just a location: `blob_id` keys on `(seq_id, epoch, lineage, upto_pos)`, with `lineage="own"` on acquire and set to the restored blob's id on every successful restore. Reuse on a hit is correct only when the lineage proves the lease still holds those cells; keying on `(seq, pos)` alone lets a branch that restored a *different* blob inherit the previous blob's state. Two-sided bounds use `expected = (upto_pos+1)·bpt + 588 + 4·n_seq_max` with slack `bpt/8`; a snapshot beyond the live tail must raise, not produce a short payload that fails later at `llama_decode -1`. `pin`/`unpin` bump a counter in `_pins`; `enforce_budget` skips any blob with `pins > 0` and, if that still leaves the budget blown, raises `MemoryBudgetError` rather than evicting a pinned blob. `predict_kv_bytes_per_token` is a pure function of three ints; `measure_kv_bytes_per_token` divides `llama_state_seq_get_size(ctx, seq)` by `n_tokens` and is the **authority** — the session caches it and uses it for both policies, logging the predicted/measured delta once per model (that delta is how an MLA model, whose compressed latent KV the formula overestimates, gets the right ceiling without a per-architecture branch). **State blobs always carry a header**, measured: 20 B for a pristine seq, 616 B at `n_ctx=256` with 1 token, ~1.4 KB at `n_ctx=1024` with 68 tokens — so measure at `n_tokens ≥ 16` (below that the header dominates and the per-token figure is inflated); the ±32 B formula test is therefore specified at 16+ tokens, not 1. Architecture dims come from `Model`'s C-API accessors, never from `meta` strings, because `meta` keys differ across exporters.
 - [ ] **Step 4: Run** — PASS.
 - [ ] **Step 5: Commit** — `feat(engine): LZ4 KV snapshots, seq pool, sub-ms restore`.
 

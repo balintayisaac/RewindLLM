@@ -240,6 +240,24 @@ that figure came from a degenerate probe whose 32 "tokens" were the same id repe
 made adjacent KV rows near-identical. On varied text the ratio is 1.0000. LRU eviction spills to
 `.rewind/snapshots/*.lz4`; total disk use is capped and reported in `/healthz`.
 
+**7.7 A state reference must name content, not a location.** Three consecutive review rounds of the
+KV manager found the same defect shape: a reuse shortcut that assumed `(sequence, position)` — or
+`(sequence, epoch, position)` — identified *which* cells a sequence holds. The decisive instance was
+`snapshot()` storing the LZ4 frame in `data` and `restore()` handing that frame to
+`seq_set_state_data`, which returns 0 on failure; the return was discarded, so every resident restore
+was a silent no-op while 21 tests stayed green (each restored into a sequence that still held the
+cells). Two rules follow, and they are architectural, not local:
+
+- `Context.seq_set_data` **raises** when the returned byte count differs from `len(buf)`. A C call that
+  reports a short write must never be able to look like success.
+- A blob id names the cells under `(lease, epoch, lineage, position)`, and `lineage` changes whenever a
+  different blob's cells are loaded into the lease. `(sequence, position)` is not an identity.
+
+The generalisation governs the tree in §5 and the fork in §6: a `TokenNode.kv_snapshot_ref` is never
+trusted on position, and the fork path restores by id through this cache — the only component that can
+name cells. Corollary for testing: a test written by the author of the bug encodes the same blind spot,
+so every reuse path needs a test that first *destroys* the state it claims to restore.
+
 ---
 
 ## 8. Wire protocol

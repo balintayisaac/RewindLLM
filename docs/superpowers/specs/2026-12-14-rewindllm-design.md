@@ -231,7 +231,10 @@ into an occupied position silently duplicates tokens (observed during probing).
 zeroed for every slot because `llama_batch_init` leaves the array uninitialised. Freed in `close()`,
 with a `__del__` safety net and an explicit `close()` test.
 
-**7.6 Snapshot budget:** 512 MB default. Blobs are LZ4-compressed; LRU eviction spills to
+**7.6 Snapshot budget:** 512 MB default. Blobs are framed with LZ4 for integrity and streaming framing,
+**not for size**: measured on real fp16 KV, LZ4 buys **1.025×** (394,204 B → 384,769 B for 32 tokens at
+level 1; level 3 gains nothing more). Plan the budget at **raw** size — compression is not a lever here
+and claiming otherwise would be exactly the kind of invented number §7 forbids. LRU eviction spills to
 `.rewind/snapshots/*.lz4`; total disk use is capped and reported in `/healthz`.
 
 ---
@@ -352,9 +355,21 @@ is *smaller* still produces a sane `snapshot_every`.
 
 So per-token snapshotting — which the spec asks for on short sequences — is affordable at 0.5B and
 **not** affordable at 4B. The division of labour is: **formula predicts, `state_seq_get_size`
-decides**. `snapshot_every` targets "a full path of `n_ctx` nodes fits in half the budget", i.e.
-`every = ceil(bpt · n_ctx² / (2 · budget))` on the effective (SWA-capped) ctx — 0.5B/512 → 1,
-7B/512 → 3, 4B/512 → 8, 4B/2048 → 144 capped at 64 with a warning.
+decides**. `snapshot_every` targets "a full path of `n_ctx` nodes fits in half the budget". Because a
+snapshot is a *prefix*, the snapshot taken at step `k·e` costs `bpt·k·e` bytes, so a full path costs a
+quadratic sum, not a linear one:
+
+```
+Σ_{k=1..n/e} bpt·k·e ≈ bpt·n² / (2e) ≤ budget/2   ⇒   every = ceil(bpt · n_ctx² / budget)
+```
+
+clamped to `[1, 64]`, evaluated on the effective (SWA-capped) ctx. Measured consequences at the 512 MB
+budget: **0.5B/64 → 1** (per-token, exactly the short-sequence case the spec asks for), **0.5B/512 → 6**,
+**7B/512 → 28**, **4B/512 → 72 → capped 64**, **4B/2048 → 1152 → capped 64 with a warning**. The cap is
+a usability floor, not a budget guarantee: past it the budget *cannot* hold a full path, and LRU
+eviction plus disk spill are what keep the process alive. An earlier draft of this section printed
+`0.5B/512 → 1` and `4B/2048 → 144`; those were not derived from the formula and were wrong (the true
+values are 6× and 8× larger).
 
 Eviction: LRU over blobs, spill to `.rewind/snapshots`, and **the refcount of a node's blob blocks
 eviction while that node is on the visible path**. A fork's parent blob is pinned until the child has

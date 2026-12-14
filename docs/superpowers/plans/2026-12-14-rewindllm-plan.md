@@ -183,21 +183,25 @@ Downloads `https://github.com/ggml-org/llama.cpp/releases/download/b6500/llama-b
   class KVBlob: blob_id: str; seq_id: int; upto_pos: int; raw_bytes: int
                 data: bytes | None      # RAW state bytes; None == disk-only
                 disk_path: Path | None; pins: int; last_used: float
-                epoch: int; lineage: str; fingerprint: str
+                epoch: int; fingerprint: str
                 n_tokens: int; snapshot_ms: float   # snapshot_ms is a COST, not a timestamp
   class SeqPool(n_seq_max: int, ctx: Context):   # ctx required: release() must wipe
-      acquire() -> int; release(seq: int); live() -> list[int]
-      epoch(seq: int) -> int; lineage(seq: int) -> str; set_lineage(seq: int, lineage: str)
+      acquire() -> int; release(seq: int); live() -> list[int]; epoch(seq: int) -> int
   @dataclass
   class SnapshotStats: count: int; live_bytes: int; disk_bytes: int; evictions: int; hits: int
                        disk_capped: int
   class KVManager(ctx: Context, budget_bytes: int = 512*2**20,
                   spill_dir: Path = Path(".rewind/snapshots"), pool: SeqPool | None = None,
                   max_disk_bytes: int = 2*2**30, fingerprint: str | None = None,
-                  bytes_per_token: int | None = None):   # measured bpt overrides the predictor
-      snapshot(seq_id: int, upto_pos: int) -> KVBlob
+                  bytes_per_token: int | None = None):   # budget/telemetry only, never correctness
+      # the manager OWNS mutation: it is the only way revision and tail stay true
+      decode(seq_id: int, tokens: Sequence[int], pos0: int, logits_last: bool = True) -> None
+      seq_rm(seq_id: int, p0: int, p1: int = -1) -> bool
+      seq_cp(src: int, dst: int, p0: int = -1, p1: int = -1) -> None
+      snapshot(seq_id: int, upto_pos: int | None = None) -> KVBlob   # None == live tail
       restore(seq_id: int, blob: KVBlob) -> float           # seconds; seq_rm + set_data
       resume(seq_id: int, blob: KVBlob, last_token: int, last_pos: int) -> np.ndarray  # restore + 1 fwd -> logits
+      tail(seq_id: int) -> int | None; revision(seq_id: int) -> int
       get(blob_id: str) -> KVBlob | None
       restore_by_id(seq_id: int, blob_id: str) -> float
       resume_by_id(seq_id: int, blob_id: str, last_token: int, last_pos: int) -> np.ndarray
@@ -215,7 +219,7 @@ Downloads `https://github.com/ggml-org/llama.cpp/releases/download/b6500/llama-b
 - [ ] **Step 2: Run** — FAIL.
 - [ ] **Step 3: Implement.** `snapshot` = two-sided bound check → `seq_get_data` → store **raw** bytes in `KVBlob.data`. `restore` = length check → `seq_rm(seq, blob.upto_pos+1, -1)` → `seq_set_data` → set the lease's `lineage` **after** the C call succeeds → record elapsed. `resume` = `restore` then `seq_rm(seq, last_pos, -1)`, `ctx.decode([last_token], last_pos, seq)` (single-element token list), and return logits. LRU order kept as an `OrderedDict[blob_id, KVBlob]`; **LZ4 exists only in the spill file** (`lz4.frame.compress` on write, decompress in exactly one place on reload, file unlinked afterwards) — keeping a frame in `data` and handing it to `seq_set_data` is the defect this task exists to avoid, since `seq_set_data` then returns 0 and the restore silently does nothing. `Context.seq_set_data` therefore **raises** when the returned byte count differs from `len(buf)`; that raise is the guard, not a post-hoc assertion in the manager.
 
-Blob ids must identify cells, not just a location: `blob_id` keys on `(seq_id, epoch, lineage, upto_pos)`, with `lineage="own"` on acquire and set to the restored blob's id on every successful restore. Reuse on a hit is correct only when the lineage proves the lease still holds those cells; keying on `(seq, pos)` alone lets a branch that restored a *different* blob inherit the previous blob's state. Two-sided bounds use `expected = (upto_pos+1)·bpt + 588 + 4·n_seq_max` with slack `bpt/8`; a snapshot beyond the live tail must raise, not produce a short payload that fails later at `llama_decode -1`. `pin`/`unpin` bump a counter in `_pins`; `enforce_budget` skips any blob with `pins > 0` and, if that still leaves the budget blown, raises `MemoryBudgetError` rather than evicting a pinned blob. `predict_kv_bytes_per_token` is a pure function of three ints; `measure_kv_bytes_per_token` divides `llama_state_seq_get_size(ctx, seq)` by `n_tokens` and is the **authority** — the session caches it and uses it for both policies, logging the predicted/measured delta once per model (that delta is how an MLA model, whose compressed latent KV the formula overestimates, gets the right ceiling without a per-architecture branch). **State blobs always carry a header**, measured: 20 B for a pristine seq, 616 B at `n_ctx=256` with 1 token, ~1.4 KB at `n_ctx=1024` with 68 tokens — so measure at `n_tokens ≥ 16` (below that the header dominates and the per-token figure is inflated); the ±32 B formula test is therefore specified at 16+ tokens, not 1. Architecture dims come from `Model`'s C-API accessors, never from `meta` strings, because `meta` keys differ across exporters.
+Blob ids must identify cells, not just a location: `blob_id` keys on `(seq_id, epoch, revision, upto_pos)`, where the **manager owns every mutation** and bumps `revision` on each `decode`/`seq_rm`/`seq_cp`/`restore`/`resume`. Reuse on an exact key hit is then provably the same cells. Do not key on `lineage` or on `(seq, pos)`: a restore-only trigger misses forward decodes, so restoring one ancestor and decoding two continuations yields the same id for different cells — the fork-from-same-ancestor collision, measured as a 151,936-float divergence. Because the manager owns decode it also knows the exact live tail, so `snapshot(seq, upto_pos=None)` takes the tail, an explicit `upto_pos` must equal it, and there is **no arithmetic bound**: the real header is `588 + 4·n_seq_max + 12·n` (measured 1,364 B at 64 tokens rising to 49,748 B at 4,096), so any `bytes_per_token`-derived limit drifts by 12 B/token and rejects a legitimate exact-tail snapshot. `bytes_per_token` is for budget policy and telemetry only. `pin`/`unpin` bump a counter in `_pins`; `enforce_budget` skips any blob with `pins > 0` and, if that still leaves the budget blown, raises `MemoryBudgetError` rather than evicting a pinned blob. `predict_kv_bytes_per_token` is a pure function of three ints; `measure_kv_bytes_per_token` divides `llama_state_seq_get_size(ctx, seq)` by `n_tokens` and is the **authority** — the session caches it and uses it for both policies, logging the predicted/measured delta once per model (that delta is how an MLA model, whose compressed latent KV the formula overestimates, gets the right ceiling without a per-architecture branch). **State blobs always carry a header**, measured: 20 B for a pristine seq, 616 B at `n_ctx=256` with 1 token, ~1.4 KB at `n_ctx=1024` with 68 tokens — so measure at `n_tokens ≥ 16` (below that the header dominates and the per-token figure is inflated); the ±32 B formula test is therefore specified at 16+ tokens, not 1. Architecture dims come from `Model`'s C-API accessors, never from `meta` strings, because `meta` keys differ across exporters.
 - [ ] **Step 4: Run** — PASS.
 - [ ] **Step 5: Commit** — `feat(engine): LZ4 KV snapshots, seq pool, sub-ms restore`.
 
@@ -227,6 +231,7 @@ Blob ids must identify cells, not just a location: `blob_id` keys on `(seq_id, e
 
 **Interfaces:**
 - Consumes `Model`, `Context`, `KVManager`, `SamplerConfig`, sampler functions.
+- **The tracer never calls `ctx.decode`/`ctx.seq_rm` directly** — `KVManager.decode`/`seq_rm` are the only mutation paths, because the manager's `revision` and `tail` accounting is what makes blob ids name cells. Constructing a `Context` and handing it to both is fine; bypassing the manager is a bug that will resurface as a stale snapshot in Phase 2.
 - Produces:
   ```python
   @dataclass(frozen=True)

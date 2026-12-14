@@ -250,8 +250,20 @@ cells). Two rules follow, and they are architectural, not local:
 
 - `Context.seq_set_data` **raises** when the returned byte count differs from `len(buf)`. A C call that
   reports a short write must never be able to look like success.
-- A blob id names the cells under `(lease, epoch, lineage, position)`, and `lineage` changes whenever a
-  different blob's cells are loaded into the lease. `(sequence, position)` is not an identity.
+- A blob id names the cells under `(lease, epoch, revision, position)`, and the **manager owns every
+  mutation** — `decode`, `seq_rm`, `seq_cp`, `restore`, `resume` — incrementing `revision` on each.
+  Revision is the only sound key: an earlier revision of this rule tried `lineage`, which changed on
+  restores but not on forward decodes, so restoring an ancestor and decoding two different
+  continuations produced the *same* blob id for different cells (a fork-from-same-ancestor collision,
+  measured as a 151,936-float divergence). `(sequence, position)` is not an identity, and neither is
+  "the last blob I restored" once decoding resumes.
+
+Corollary on state sizing: the sequence-state header is **not constant**. Measured at `n_seq_max=2`
+across 64→4096 tokens: `1364, 2132, 3668, 6740, 12884, 25172, 49748`, i.e. `588 + 4·n_seq_max + 12·n`.
+So any bound inferred from `bytes_per_token` drifts by 12 B/token, and a `bytes_per_token` measured at
+16 tokens is inflated by the header share. Because the manager owns mutation it knows the exact live
+tail, so snapshot bounds are an equality check and never arithmetic — `bytes_per_token` is budget
+policy and telemetry only.
 
 The generalisation governs the tree in §5 and the fork in §6: a `TokenNode.kv_snapshot_ref` is never
 trusted on position, and the fork path restores by id through this cache — the only component that can

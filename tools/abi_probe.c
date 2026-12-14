@@ -56,7 +56,16 @@ int main(void) {
     OFF(struct llama_context_params, kv_unified);
 
     SZ(llama_token_data);
+    OFF(llama_token_data, id);
+    OFF(llama_token_data, logit);
+    OFF(llama_token_data, p);
+
     SZ(llama_token_data_array);
+    OFF(llama_token_data_array, data);
+    OFF(llama_token_data_array, size);
+    OFF(llama_token_data_array, selected);
+    OFF(llama_token_data_array, sorted);
+
     SZ(struct llama_sampler_chain_params);
 
     /* enum values the binding layer hardcodes */

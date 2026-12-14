@@ -45,9 +45,16 @@ EXPECTED = {
     "offsetof struct llama_context_params.offload_kqv": 113,
     "offsetof struct llama_context_params.swa_full": 116,
     "offsetof struct llama_context_params.kv_unified": 117,
-    # token data
+    # token data — sizes AND field offsets: a same-size field reorder must not slip through
     "sizeof llama_token_data": 12,
+    "offsetof llama_token_data.id": 0,
+    "offsetof llama_token_data.logit": 4,
+    "offsetof llama_token_data.p": 8,
     "sizeof llama_token_data_array": 32,
+    "offsetof llama_token_data_array.data": 0,
+    "offsetof llama_token_data_array.size": 8,
+    "offsetof llama_token_data_array.selected": 16,
+    "offsetof llama_token_data_array.sorted": 24,
     "sizeof struct llama_sampler_chain_params": 1,
     # enums the binding layer hardcodes
     "llama_rope_type_none": -1,

@@ -197,8 +197,10 @@ Downloads `https://github.com/ggml-org/llama.cpp/releases/download/b6500/llama-b
                   bytes_per_token: int | None = None):   # budget/telemetry only, never correctness
       # the manager OWNS mutation: it is the only way revision and tail stay true
       decode(seq_id: int, tokens: Sequence[int], pos0: int, logits_last: bool = True) -> None
-      seq_rm(seq_id: int, p0: int, p1: int = -1) -> bool
-      seq_cp(src: int, dst: int, p0: int = -1, p1: int = -1) -> None
+      last_logits() -> np.ndarray                    # the only logits access; `ctx` is private
+      seq_rm(seq_id: int, p0: int) -> bool           # SUFFIX truncation only; no p1
+      seq_cp(src: int, dst: int) -> None             # FULL copy only; partial aborts ggml
+      fork_from_blob(dst_seq: int, blob: KVBlob) -> None   # the only legal cross-epoch transfer
       snapshot(seq_id: int, upto_pos: int | None = None) -> KVBlob   # None == live tail
       restore(seq_id: int, blob: KVBlob) -> float           # seconds; seq_rm + set_data
       resume(seq_id: int, blob: KVBlob, last_token: int, last_pos: int) -> np.ndarray  # restore + 1 fwd -> logits

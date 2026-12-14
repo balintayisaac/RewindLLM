@@ -278,6 +278,15 @@ So any bound inferred from `bytes_per_token` drifts by 12 B/token, and a `bytes_
 tail, so snapshot bounds are an equality check and never arithmetic — `bytes_per_token` is budget
 policy and telemetry only.
 
+A third corollary, learned the hard way: **expose only the operations whose effect on the cache the
+bookkeeping can model.** A partial `seq_cp` is `GGML_ASSERT(is_full)` — a process abort, not an
+exception — and a prefix/middle `seq_rm` leaves non-contiguous cells while the tail still claims a
+contiguous prefix, so a snapshot taken afterwards silently describes cells that are not there. So
+`seq_cp(src, dst)` has no range parameters and `seq_rm(seq, p0)` truncates a suffix and nothing else.
+Cross-epoch transfers go through an explicit `fork_from_blob`, because "restore a blob from a lease that
+was since wiped and re-acquired" is a different operation and must not be spelled the same way. Every
+parameter that lets a caller ask for something unmodellable is a future silent no-op.
+
 The generalisation governs the tree in §5 and the fork in §6: a `TokenNode.kv_snapshot_ref` is never
 trusted on position, and the fork path restores by id through this cache — the only component that can
 name cells. Corollary for testing: a test written by the author of the bug encodes the same blind spot,

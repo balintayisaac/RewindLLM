@@ -21,7 +21,7 @@ package = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "--strict-markers"
+addopts = "--strict-markers -m \"not slow\""
 markers = [
     "slow: end-to-end tests that start a server or load a large model",
 ]

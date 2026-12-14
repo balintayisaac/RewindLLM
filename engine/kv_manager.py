@@ -20,6 +20,12 @@ per-sequence ``revision`` and maintains the exact live ``tail``; a snapshot can
 only be taken at that tail. Invariant: a blob id names the cells under (lease,
 epoch, revision, position); revision advances on every mutation, so an id can
 never describe cells that have since changed.
+
+Only operations whose effect on cells this class can model are exposed:
+``decode`` must append at the live tail, ``seq_rm`` truncates a suffix,
+``seq_cp`` copies a full buffer (b6500 aborts on a partial copy), and an
+old-epoch blob cannot be restored into a re-acquired lease (use
+``fork_from_blob``). The context itself is not reachable for mutation.
 """
 from __future__ import annotations
 
@@ -218,11 +224,11 @@ def context_fingerprint(ctx: Context) -> str:
 class KVManager:
     """Sole owner of KV mutation, snapshots, spill and budget.
 
-    ``ctx`` is exposed for ``last_logits()`` and telemetry only: mutating it
-    directly (``ctx.decode``, ``ctx.seq_rm``, ...) changes cells behind the
-    manager's back, which invalidates ``revision``/``tail`` and therefore every
-    blob id. All mutation goes through ``decode``/``seq_rm``/``seq_cp``/
-    ``restore``/``resume``.
+    ``last_logits()`` is how the tracer reads the row; ``ctx_view()`` is for
+    telemetry only — mutating through it changes cells behind the manager's back,
+    which invalidates ``revision``/``tail`` and therefore every blob id. All
+    mutation goes through ``decode``/``seq_rm``/``seq_cp``/``restore``/
+    ``resume``/``fork_from_blob``.
 
     ``bytes_per_token`` is **budget policy and telemetry only, never
     correctness** — snapshots are checked against the exact live tail, not
@@ -255,9 +261,17 @@ class KVManager:
     def fingerprint(self) -> str:
         return self._fingerprint
 
-    @property
-    def ctx(self) -> Context:
-        """For ``last_logits()``/telemetry; mutate through this class, never the ctx."""
+    def last_logits(self) -> np.ndarray:
+        """The last decoded row (a copy); the tracer uses this, not the context."""
+        return self._ctx.last_logits()
+
+    def ctx_view(self) -> Context:
+        """Telemetry-only view of the context (sizes, RSS, logit buffers).
+
+        Mutating through it bypasses the manager: cells change behind its back,
+        ``revision``/``tail`` go stale and every blob id is invalidated. There is
+        no supported reason to call it outside telemetry.
+        """
         return self._ctx
 
     def _sync(self, seq_id: int) -> None:
@@ -289,33 +303,43 @@ class KVManager:
     # -- mutation (the only way cells may change) --------------------------
     def decode(self, seq_id: int, tokens: Sequence[int], pos0: int,
                logits_last: bool = True) -> None:
-        """Decode ``tokens`` at ``pos0..``; an append (Task 4/6 never decode into a hole)."""
+        """Append ``tokens`` at the live tail (``pos0 == tail + 1``, or 0 when empty)."""
         self._sync(seq_id)
+        current = self._tail.get(int(seq_id))
+        expected = 0 if current is None else current + 1
+        if int(pos0) != expected:
+            raise ValueError(
+                f"decode(seq={seq_id}, pos0={pos0}) would leave a gap: the live tail is "
+                f"{'empty' if current is None else current}, so the next position is "
+                f"{expected}")
         self._ctx.decode(tokens, pos0, seq_id, logits_last=logits_last)
         self._bump(seq_id)
-        end = int(pos0) + len(tokens) - 1
-        current = self._tail.get(int(seq_id))
-        self._tail[int(seq_id)] = end if current is None else max(current, end)
+        self._tail[int(seq_id)] = int(pos0) + len(tokens) - 1
 
-    def seq_rm(self, seq_id: int, p0: int, p1: int = -1) -> bool:
+    def seq_rm(self, seq_id: int, p0: int) -> bool:
+        """Truncate the sequence to ``[0, p0-1]``. Suffix only: the cells must stay a
+        prefix, or ``tail``/``n_tokens`` would describe cells that are not there."""
+        p0 = int(p0)
+        if p0 < 0:
+            raise ValueError(f"seq_rm needs p0 >= 0 (suffix truncation), got {p0}")
         self._sync(seq_id)
-        removed = self._ctx.seq_rm(seq_id, p0, p1)
+        removed = self._ctx.seq_rm(seq_id, p0, -1)
         self._bump(seq_id)
-        self._tail[int(seq_id)] = _tail_after_rm(self._tail.get(int(seq_id)), p0, p1)
+        tail = self._tail.get(int(seq_id))
+        if tail is not None and p0 <= tail:
+            self._tail[int(seq_id)] = p0 - 1 if p0 > 0 else None
         return removed
 
-    def seq_cp(self, src: int, dst: int, p0: int = -1, p1: int = -1) -> None:
+    def seq_cp(self, src: int, dst: int) -> None:
+        """Copy all of ``src`` onto ``dst``. b6500 aborts on a partial copy, so a
+        range cannot be requested (and the destination becomes an exact copy)."""
         self._sync(src)
         self._sync(dst)
-        self._ctx.seq_cp(src, dst, p0, p1)
+        self._ctx.seq_cp(src, dst)
         self._bump(src)
         self._bump(dst)
         source = self._tail.get(int(src))
-        if source is not None:
-            high = source if p1 < 0 else min(int(p1) - 1, source)
-            if high >= max(int(p0), 0):
-                current = self._tail.get(int(dst))
-                self._tail[int(dst)] = high if current is None else max(current, high)
+        self._tail[int(dst)] = source
 
     # -- snapshots ---------------------------------------------------------
     def snapshot(self, seq_id: int, upto_pos: int | None = None) -> KVBlob:
@@ -346,7 +370,7 @@ class KVManager:
             raise RuntimeError(
                 f"seq {seq_id} produced {len(raw)} B for {n_tokens} tokens — the live "
                 "tail says there should be cells here")
-        blob = KVBlob(blob_id=self._unique_id(blob_id), seq_id=int(seq_id),
+        blob = KVBlob(blob_id=blob_id, seq_id=int(seq_id),
                       upto_pos=int(upto_pos), raw_bytes=len(raw), data=raw, disk_path=None,
                       pins=0, last_used=time.monotonic(), epoch=epoch, revision=revision,
                       fingerprint=self._fingerprint, n_tokens=n_tokens,
@@ -355,20 +379,13 @@ class KVManager:
         self.enforce_budget()
         return blob
 
-    def _unique_id(self, base: str) -> str:
-        """Ids already carry (epoch, revision); a clash can only come from a context
-        mutated behind the manager's back, so disambiguate instead of overwriting."""
-        candidate = base
-        while candidate in self._blobs:
-            candidate += "x"
-        return candidate
-
     # -- restore / resume --------------------------------------------------
     def restore(self, seq_id: int, blob: KVBlob) -> float:
         """Put the blob's cells back; returns the seconds spent in the KV calls
         (disk decompression is I/O and happens before the timer)."""
         self._sync(seq_id)
         self._check_blob(blob)
+        self._check_epoch(blob, seq_id)
         data = self._materialise(blob)
         if len(data) != blob.raw_bytes:
             raise RuntimeError(f"blob {blob.blob_id} is truncated: {len(data):,} B of "
@@ -394,7 +411,32 @@ class KVManager:
         self.restore(seq_id, blob)               # fingerprint-checked, cells .. upto_pos
         self.seq_rm(seq_id, int(last_pos))       # free the cell we will re-create
         self.decode(seq_id, [int(last_token)], int(last_pos))
-        return self._ctx.last_logits()
+        return self.last_logits()
+
+    def fork_from_blob(self, dst_seq: int, blob: KVBlob) -> None:
+        """Install ``blob``'s cells into a *fresh* lease, across epochs (Task 6's fork).
+
+        ``restore`` refuses a blob from a released lease; a fork is the legitimate
+        way to start a new branch from old cells. The destination must be empty
+        (a freshly acquired lease), the blob must belong to this manager, and the
+        source blob is not modified. The new lease gets the blob's ``tail`` and a
+        new ``revision``, so the next snapshot is a fresh, epoch-correct id.
+        """
+        self._sync(dst_seq)
+        self._check_blob(blob)
+        tail = self._tail.get(int(dst_seq))
+        if tail is not None:
+            raise ValueError(
+                f"fork_from_blob needs a fresh lease: seq {dst_seq} already holds cells up "
+                f"to {tail}; acquire a new lease instead")
+        data = self._materialise(blob)
+        if len(data) != blob.raw_bytes:
+            raise RuntimeError(f"blob {blob.blob_id} is truncated: {len(data):,} B of "
+                               f"{blob.raw_bytes:,} B — refusing to fork")
+        self._ctx.seq_rm(dst_seq, 0, -1)
+        self._ctx.seq_set_data(data, dst_seq)
+        self._bump(dst_seq)
+        self._tail[int(dst_seq)] = blob.upto_pos
 
     def _check_blob(self, blob: KVBlob) -> None:
         """Provenance and ownership, before anything that can mutate the context."""
@@ -408,6 +450,18 @@ class KVManager:
                 f"blob {blob.blob_id} is not registered with this manager: it belongs to "
                 "another manager, and restoring it would change the context before the "
                 "bookkeeping could fail")
+
+    def _check_epoch(self, blob: KVBlob, seq_id: int) -> None:
+        """A blob from a released lease must never be restored into the new one."""
+        if self._pool is None:
+            return
+        epoch = self._pool.epoch(int(seq_id))
+        if blob.epoch != epoch:
+            raise ValueError(
+                f"blob {blob.blob_id} was snapshot in lease epoch {blob.epoch} but seq "
+                f"{seq_id} is in epoch {epoch}: cells from a released lease cannot be "
+                "restored into a new one — fork_from_blob(dst_seq, blob) is the "
+                "cross-epoch path")
 
     def _materialise(self, blob: KVBlob) -> bytes:
         """Live raw data (a hit) or a lazy reload of the LZ4 spill file."""
@@ -534,15 +588,3 @@ class KVManager:
         return SnapshotStats(count=len(self._blobs), live_bytes=self._payload(True),
                              disk_bytes=self._payload(False), evictions=self._evictions,
                              hits=self._hits, disk_capped=self._disk_capped)
-
-
-def _tail_after_rm(tail: int | None, p0: int, p1: int) -> int | None:
-    """New live tail after ``seq_rm(p0, p1)`` with the bindings' semantics."""
-    if tail is None:
-        return None
-    start = max(int(p0), 0)
-    if start > tail:
-        return tail                              # nothing at or after start
-    if int(p1) < 0 or int(p1) - 1 >= tail:
-        return start - 1 if start > 0 else None
-    return tail                                  # a middle/prefix chunk was removed

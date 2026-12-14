@@ -2,7 +2,7 @@ PY ?= .venv/bin/python
 UV ?= uv
 MODEL ?= /home/isaacb/Syntara/models/syntara-draft-0.5b-q8_0.gguf
 
-.PHONY: help setup llama test gate bench dev ui-install ui-dev ui-build clean
+.PHONY: help setup llama test test-all gate bench dev ui-install ui-dev ui-build clean
 
 # NOTE: bench/dev/ui-* target files arrive in Tasks 9, 12 and 17. They are listed here so the
 # command surface is fixed early; until then those targets fail with "no such file", which is
@@ -11,7 +11,8 @@ MODEL ?= /home/isaacb/Syntara/models/syntara-draft-0.5b-q8_0.gguf
 help:
 	@echo "setup       create .venv and install dependencies"
 	@echo "llama       fetch/verify the pinned llama.cpp b6500 bundle"
-	@echo "test        run the suite (gate tests must not skip)"
+	@echo "test        run the suite without the slow gates (default)"
+	@echo "test-all    run everything, including the slow 4096-token gate"
 	@echo "bench       print snapshot/restore latency table"
 	@echo "dev         run the API server"
 	@echo "ui-install  npm install for ui/"
@@ -27,6 +28,9 @@ llama:
 
 test:
 	REWINDLLM_MODEL=$(MODEL) $(PY) -m pytest
+
+test-all:
+	REWINDLLM_MODEL=$(MODEL) $(PY) -m pytest -o addopts="--strict-markers"
 
 bench:
 	REWINDLLM_MODEL=$(MODEL) $(PY) scripts/bench_restore.py

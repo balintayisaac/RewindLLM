@@ -496,14 +496,28 @@ class Context:
         return np.ctypeslib.as_array(ptr, shape=(self._n_vocab,)).copy()
 
     def seq_rm(self, seq_id: int, p0: int, p1: int = -1) -> bool:
-        """Remove positions [p0, p1); p1<0 means [p0, inf), p0<0 means [0, p1)."""
+        """Remove positions [p0, p1); p1<0 means [p0, inf), p0<0 means [0, p1).
+
+        Only a suffix truncation (``p1 < 0``) is supported. A partial range is a
+        legal llama.cpp call but leaves cells that are no longer a prefix, which
+        makes the KV manager's ``tail``/``revision`` contract a lie — so it
+        raises here instead of silently doing cell surgery.
+        """
         self._h()
+        if p1 >= 0 and p1 != -1:
+            raise ValueError("partial seq_rm is not supported: the manager's tail "
+                             "invariant requires truncation to the end")
         return bool(_L.llama_memory_seq_rm(self._mem, int(seq_id), int(p0), int(p1)))
 
-    def seq_cp(self, src: int, dst: int, p0: int = -1, p1: int = -1) -> None:
-        """Copy positions [p0, p1) of sequence `src` onto sequence `dst`."""
+    def seq_cp(self, src: int, dst: int) -> None:
+        """Copy all of sequence `src` onto sequence `dst`.
+
+        b6500 asserts — and aborts the process — on a partial copy
+        ("seq_cp() is only supported for full KV buffers"), so the range
+        arguments are gone rather than validated at runtime.
+        """
         self._h()
-        _L.llama_memory_seq_cp(self._mem, int(src), int(dst), int(p0), int(p1))
+        _L.llama_memory_seq_cp(self._mem, int(src), int(dst), -1, -1)
 
     def seq_get_size(self, seq_id: int) -> int:
         return int(_L.llama_state_seq_get_size(self._h(), int(seq_id)))

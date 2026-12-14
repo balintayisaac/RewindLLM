@@ -134,6 +134,25 @@ def test_seq_set_data_rejects_truncated_buffer(ctx: Context) -> None:
         ctx.seq_set_data(blob[:-1000], 1)
 
 
+def test_seq_cp_is_full_buffer_only(ctx: Context) -> None:
+    """b6500 aborts the process on a partial copy (GGML_ASSERT), so the range
+    arguments are gone: only the full-buffer copy can be requested."""
+    ctx.decode([11, 12, 13], 0, 0)
+    with pytest.raises(TypeError):
+        ctx.seq_cp(0, 1, 0, 2)  # type: ignore[call-arg]
+    ctx.seq_cp(0, 1)            # the only supported form
+    assert ctx.seq_get_size(1) == ctx.seq_get_size(0)
+
+
+def test_seq_rm_rejects_partial_range(ctx: Context) -> None:
+    """The manager's tail invariant needs a suffix truncation, not cell surgery."""
+    ctx.decode([11, 12, 13], 0, 0)
+    with pytest.raises(ValueError, match="partial seq_rm"):
+        ctx.seq_rm(0, 0, 2)
+    assert ctx.seq_rm(0, 2, -1) is True
+    assert ctx.seq_get_size(0) < 3 * 12_000    # positions 0..1 only
+
+
 def test_context_close_is_idempotent_and_frees(model: Model) -> None:
     ctx = Context(model, n_ctx=64)
     ctx.decode([11], 0, 0)

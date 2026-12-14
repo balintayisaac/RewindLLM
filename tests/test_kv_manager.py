@@ -13,6 +13,11 @@ manager is the sole owner of KV mutation, so ``decode``/``seq_rm``/``seq_cp``/
 A blob id names the cells under (lease, epoch, revision, position); an id can
 never describe cells that have since changed.
 
+Round 5 narrows the API to the operations the manager can model: ``seq_rm`` is a
+suffix truncation, ``seq_cp`` is always full-buffer (b6500 aborts on a partial
+copy), an old-epoch blob cannot be restored into a re-acquired lease (fork with
+``fork_from_blob``), and the context is no longer reachable as ``kv.ctx``.
+
 Nothing here iterates the vocabulary, and there is exactly one ``Model`` for the
 whole module (this box has ~1–2 GB free and is swapping).
 """
@@ -198,12 +203,15 @@ def test_snapshot_at_wrong_position_raises(ctx: Context, kv: KVManager) -> None:
     assert kv.stats().count == 0, "the rejected snapshot registered a blob"
 
 
+@pytest.mark.slow
 def test_exact_tail_snapshot_at_4096_succeeds(ctx: Context, tmp_path: Path) -> None:
     """The case the byte-arithmetic bound could not do: an exact-tail snapshot whose
     bytes/token was measured at 16 tokens (where the header inflates it).
 
-    n_ctx is 12288, not 8192: b6500 splits the KV cache across n_seq_max, so
-    8192/2 = 4096 cells per sequence and a decode at position 4096 fails with
+    Marked ``slow``: ~83 s and ~1.3 GB RSS on this box, so it is excluded from the
+    default run and covered there by the 1024-token test below; ``make test-all``
+    runs it. n_ctx is 12288, not 8192: b6500 splits the KV cache across n_seq_max,
+    so 8192/2 = 4096 cells per sequence and a decode at position 4096 fails with
     rc=1 (measured). 12288/2 = 6144 leaves room; the snapshot payload is
     identical (the header only depends on n_seq_max, not n_ctx).
     """
@@ -236,6 +244,27 @@ def test_exact_tail_snapshot_at_4096_succeeds(ctx: Context, tmp_path: Path) -> N
         warm.close()
         if tuned is not None:
             tuned.close()
+        big.close()
+
+
+def test_exact_tail_snapshot_at_1024_succeeds(ctx: Context, tmp_path: Path) -> None:
+    """The 4096-token gate in the default run, at 1024 tokens (fast, ~40 MB)."""
+    big = Context(ctx.model, n_ctx=2560, n_batch=64, n_ubatch=64, n_seq_max=2)
+    manager = KVManager(big, spill_dir=tmp_path / "exact")
+    try:
+        tokens = [11 + (i % 40) for i in range(1024)]
+        manager.decode(0, tokens, 0)
+        assert manager.tail(0) == 1023
+        blob = manager.snapshot(0)
+        assert blob.n_tokens == 1024
+        assert blob.raw_bytes == big.seq_get_size(0)
+        assert manager.snapshot(0, 1023) is blob
+        print(f"\n1024-token exact-tail snapshot: {blob.raw_bytes:,} B")
+        manager.decode(0, [42], 1024)
+        assert manager.tail(0) == 1024
+        assert big.seq_get_size(0) > blob.raw_bytes
+    finally:
+        manager.close()
         big.close()
 
 
@@ -440,6 +469,101 @@ def test_restore_does_not_disturb_other_seqs(ctx: Context, kv: KVManager) -> Non
     kv.decode(1, [OTHER[19]], 19)
     assert np.array_equal(ctx.last_logits(), logits1)
     assert np.array_equal(kv.resume(0, blob, TOKENS[19], 19), logits0)
+
+
+def test_unmodellable_ops_rejected(ctx: Context, kv: KVManager) -> None:
+    """Partial rm and partial cp cannot be modelled, so they are not in the API."""
+    _decode(kv, 20)
+    with pytest.raises(TypeError):
+        kv.seq_rm(0, 0, 5)                    # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        kv.seq_cp(0, 1, 10, 15)               # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="partial seq_rm"):
+        ctx.seq_rm(0, 0, 5)
+    with pytest.raises(TypeError):
+        ctx.seq_cp(0, 1, 10, 15)              # type: ignore[call-arg]
+    kv.seq_rm(0, 5)                           # suffix truncation still works
+    assert kv.tail(0) == 4
+
+
+def test_decode_rejects_gap(ctx: Context, kv: KVManager) -> None:
+    """A gap is a manager-level error, not llama_decode's opaque -1."""
+    with pytest.raises(ValueError) as err:
+        kv.decode(0, [TOKENS[0]], 5)
+    assert "0" in str(err.value) and "5" in str(err.value)
+    assert ctx.seq_get_size(0) == _pristine(ctx), "the rejected decode touched the seq"
+    _decode(kv, 20)
+    with pytest.raises(ValueError) as err:
+        kv.decode(0, [TOKENS[20]], 21)
+    assert "20" in str(err.value) and "21" in str(err.value)
+
+
+def test_restore_rejects_old_epoch_blob(ctx: Context, tmp_path: Path) -> None:
+    """A blob from a released lease must not be restored into the new one."""
+    pool = SeqPool(ctx.n_seq_max, ctx)
+    manager = KVManager(ctx, pool=pool, spill_dir=tmp_path / "epoch")
+    try:
+        seq = pool.acquire()
+        manager.decode(seq, TOKENS[:20], 0)
+        old = manager.snapshot(seq)
+        pool.release(seq)
+        pool.acquire()                            # epoch 0 -> 1, cells wiped
+        assert pool.epoch(seq) == old.epoch + 1
+        size = ctx.seq_get_size(seq)
+        with pytest.raises(ValueError) as err:
+            manager.restore(seq, old)
+        message = str(err.value)
+        assert "epoch" in message
+        assert str(old.epoch) in message and str(pool.epoch(seq)) in message
+        assert ctx.seq_get_size(seq) == size, "a stale-epoch restore mutated the lease"
+        with pytest.raises(ValueError, match="epoch"):
+            manager.resume(seq, old, TOKENS[19], 19)
+        assert ctx.seq_get_size(seq) == size
+    finally:
+        manager.close()
+
+
+def test_fork_from_blob_is_the_cross_epoch_path(ctx: Context, tmp_path: Path) -> None:
+    """fork_from_blob installs cells into a fresh lease; resume then has diff 0."""
+    pool = SeqPool(ctx.n_seq_max, ctx)
+    manager = KVManager(ctx, pool=pool, spill_dir=tmp_path / "fork")
+    try:
+        src = pool.acquire()
+        manager.decode(src, TOKENS[:20], 0)
+        source_blob = manager.snapshot(src)
+        payload = source_blob.data
+        dst = pool.acquire()
+        pool.release(dst)
+        pool.acquire()                            # fresh lease, next epoch
+        assert pool.epoch(dst) == source_blob.epoch + 1
+        assert manager.tail(dst) is None
+        manager.fork_from_blob(dst, source_blob)
+        assert manager.tail(dst) == source_blob.upto_pos == 19
+        assert ctx.seq_get_size(dst) == source_blob.raw_bytes
+        manager.decode(dst, [TOKENS[20]], 20)     # child continuation
+        row_fork = ctx.last_logits().copy()
+        child = manager.snapshot(dst, 20)
+        assert child.epoch == pool.epoch(dst) and child.seq_id == dst
+        resumed = manager.resume(dst, child, TOKENS[20], 20)
+        assert np.array_equal(resumed, row_fork), "forked continuation does not replay"
+        manager.decode(src, [TOKENS[20]], 20)     # same continuation on the source
+        assert np.array_equal(ctx.last_logits(), row_fork), "fork did not copy the cells"
+        assert source_blob.data is payload, "fork_from_blob mutated the source blob"
+        assert source_blob.upto_pos == 19 and source_blob.epoch == 0
+    finally:
+        manager.close()
+
+
+def test_manager_exposes_no_ctx_escape_hatch(kv: KVManager) -> None:
+    """The old public ``ctx`` must not creep back: mutation has one owner."""
+    assert not hasattr(kv, "ctx")
+    assert hasattr(kv, "last_logits") and hasattr(kv, "ctx_view")
+    assert isinstance(kv.ctx_view(), Context)
+
+
+def test_last_logits_delegates_to_the_context(ctx: Context, kv: KVManager) -> None:
+    _decode(kv, 20)
+    assert np.array_equal(kv.last_logits(), ctx.last_logits())
 
 
 def test_seq_cp_bookkeeping(ctx: Context, kv: KVManager) -> None:

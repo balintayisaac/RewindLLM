@@ -180,12 +180,16 @@ Downloads `https://github.com/ggml-org/llama.cpp/releases/download/b6500/llama-b
 - Consumes: `Context` from Task 1.
 - Produces:
   ```python
-  @dataclass
-  class KVBlob: blob_id: str; seq_id: int; upto_pos: int; raw_bytes: int
-                data: bytes | None      # RAW state bytes; None == disk-only
-                disk_path: Path | None; pins: int; last_used: float
-                epoch: int; fingerprint: str
-                n_tokens: int; snapshot_ms: float   # snapshot_ms is a COST, not a timestamp
+  @dataclass(frozen=True)
+  class KVBlob: blob_id: str; seq_id: int; epoch: int; revision: int
+                upto_pos: int; n_tokens: int; raw_bytes: int
+                fingerprint: str; snapshot_ms: float   # snapshot_ms is a COST, not a timestamp
+  # identity is frozen: storage state (data/disk_path/pins/last_used) lives in a
+  # manager-private entry keyed by blob_id, so a caller cannot forge a blob by
+  # assigning upto_pos into a payload that does not have that many cells.
+  @dataclass(frozen=True)
+  class ContextTelemetry: n_ctx: int; n_batch: int; n_ubatch: int; n_seq_max: int
+                          n_threads: int; kv_bytes_total: int; model_desc: str
   class SeqPool(n_seq_max: int, ctx: Context):   # ctx required: release() must wipe
       acquire() -> int; release(seq: int); live() -> list[int]; epoch(seq: int) -> int
   @dataclass
@@ -205,6 +209,7 @@ Downloads `https://github.com/ggml-org/llama.cpp/releases/download/b6500/llama-b
       restore(seq_id: int, blob: KVBlob) -> float           # seconds; seq_rm + set_data
       resume(seq_id: int, blob: KVBlob, last_token: int, last_pos: int) -> np.ndarray  # restore + 1 fwd -> logits
       tail(seq_id: int) -> int | None; revision(seq_id: int) -> int
+      telemetry() -> ContextTelemetry   # scalars only; no path to the live Context exists
       get(blob_id: str) -> KVBlob | None
       restore_by_id(seq_id: int, blob_id: str) -> float
       resume_by_id(seq_id: int, blob_id: str, last_token: int, last_pos: int) -> np.ndarray

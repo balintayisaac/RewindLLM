@@ -201,17 +201,30 @@ class TokenNode:
 
 ## 6. The rewind contract (what we tell the user)
 
-The spec's Gate 1 sets a <15 ms restore target. Measured truth:
+The spec's Gate 1 sets a <15 ms restore target. Measured truth, at 0.5B/Q8_0 with a 32-token blob,
+20 iterations, timed around `seq_rm` + `seq_set_data`:
 
-* KV restore alone: **0.15 ms** — 100× inside budget.
-* Making the node *samplable* again: **+1 forward pass** (43.6 ms at 0.5B), because seq blobs do not
+| case | median | max |
+|---|---|---|
+| resident, nothing to trim | **0.068 ms** | 0.254 ms |
+| resident, trimming a 5-token surplus every call | 0.173 ms | 0.245 ms |
+| spilled (file decompressed and deleted) | 0.135 ms | 0.549 ms |
+
+So the target is met with ~200× headroom on the KV side, and the two conditions that move it are
+surplus cells to remove and whether the blob has to come back off disk. A single number would hide
+both, so every node reports the measured split:
+
+* KV restore alone: **0.07 ms typical**, 0.17 ms when a surplus is trimmed, 0.14 ms from disk.
+* Making the node *samplable* again: **+1 forward pass** (~46 ms at 0.5B), because seq blobs do not
   carry logits.
 
 We do **not** paper over this. Every node reports both numbers:
 
 ```json
-"restore": {"kv_ms": 0.15, "logit_rebuild_ms": 53.1, "total_ms": 53.3, "method": "seq_set_data+1fwd"}
+"restore": {"kv_ms": 0.068, "logit_rebuild_ms": 45.9, "total_ms": 46.0, "method": "seq_set_data+1fwd",
+            "trimmed_cells": 0, "source": "resident"}
 ```
+
 
 If the user wants instant *visual* rewind, the UI re-renders from cached node telemetry with zero engine
 work; only *forking or resuming* pays the 53 ms. An optional `logits_cache="fp16"` mode (304 KB/node)
@@ -277,6 +290,17 @@ So any bound inferred from `bytes_per_token` drifts by 12 B/token, and a `bytes_
 16 tokens is inflated by the header share. Because the manager owns mutation it knows the exact live
 tail, so snapshot bounds are an equality check and never arithmetic — `bytes_per_token` is budget
 policy and telemetry only.
+
+Two further corollaries, both learned the hard way in review:
+
+* **A public mutable identity is an escape hatch too.** `KVBlob` was a mutable dataclass, so
+  `b.upto_pos = 10000` forged a blob whose payload held 20 cells; the manager forked it and believed
+  the lease was 10,000 tokens deep. Identity fields are frozen; storage state lives in a
+  manager-private entry keyed by `blob_id`.
+* **Do not hand out the live engine object.** `ctx_view()` was added as a "telemetry-only" accessor
+  and returned the real `Context`, so `kv.ctx_view().seq_rm(...)` changed cells behind the
+  bookkeeping and a subsequent `snapshot` returned a stale blob. Telemetry is a frozen dataclass of
+  scalars; there is no supported path to the context object at all.
 
 A third corollary, learned the hard way: **expose only the operations whose effect on the cache the
 bookkeeping can model.** A partial `seq_cp` is `GGML_ASSERT(is_full)` — a process abort, not an

@@ -1,16 +1,13 @@
 """Explicit, snapshot-able sampler for RewindLLM.
 
-llama.cpp's sampler chain owns an RNG that cannot be serialised, so replay
-determinism is impossible with it. This module replaces that chain: raw logits
-in, one explicit float64 NumPy distribution out, one ``np.random.Generator``
-per branch node whose ``bit_generator.state`` is written onto every TokenNode.
+llama.cpp's sampler chain owns an RNG that cannot be serialised, so replay is
+impossible with it. This module replaces it: raw logits in, one explicit float64
+distribution out, one ``np.random.Generator`` per branch node whose
+``bit_generator.state`` is written onto every TokenNode.
 
-Rules that must not be "improved" without re-measuring: all arithmetic is
-float64; ``build_probs`` runs softmax -> top_k -> top_p -> min_p -> renormalise
-(``min_p`` compares against the post-mask max); ``temperature == 0`` is the
-greedy one-hot path; ``sample`` is one ``rng.random()`` plus a cumulative
-search, never ``rng.choice(p=...)``; nothing iterates the vocabulary in Python
-(``candidates`` is ``argpartition`` + a k-element sort).
+Rules not to "improve": float64; softmax -> top_k -> top_p -> min_p ->
+renormalise (``min_p`` against the post-mask max); greedy at ``temperature == 0``;
+one ``rng.random()`` + cumulative search; no Python vocabulary loop.
 """
 from __future__ import annotations
 
@@ -33,9 +30,7 @@ class SamplerConfig:
 
 @dataclass(frozen=True)
 class Candidate:
-    """One inspected token; ``rank`` 0 is the most probable. ``text`` is filled
-    by the caller from the vocab; the trailing defaults keep the field order.
-    """
+    """One inspected token; ``rank`` 0 is most probable; ``text`` set by caller."""
 
     token_id: int
     text: str = ""
@@ -66,9 +61,9 @@ def _renorm(probs: np.ndarray) -> np.ndarray:
 def softmax(logits: np.ndarray, temperature: float) -> np.ndarray:
     """Softmax over a float64 copy of ``logits`` (peak-subtracted, stable).
 
-    ``temperature <= 0`` is the greedy path: a one-hot at ``argmax``, ties to
-    the lowest id. A non-finite peak (e.g. all ``-inf`` after masking) is a
-    degenerate case callers should never hit: a one-hot at id 0, never NaN.
+    ``temperature <= 0`` is greedy: one-hot at ``argmax`` (ties to lowest id).
+    A non-finite peak (all ``-inf`` or any NaN) is degenerate: one-hot at
+    ``argmax`` (first NaN/inf id, or 0 for all ``-inf``), never a NaN row.
     """
     logits = _f64(logits)
     if logits.size == 0:
@@ -82,6 +77,16 @@ def softmax(logits: np.ndarray, temperature: float) -> np.ndarray:
     return _renorm(weights)
 
 
+def _top_k_indices(values: np.ndarray, k: int) -> np.ndarray:
+    """Indices of the k largest values; exact ties at the cut go to the lowest id."""
+    kth = np.partition(values, values.size - k)[values.size - k]
+    keep = values > kth
+    missing = k - int(np.count_nonzero(keep))
+    if missing > 0:
+        keep[np.flatnonzero(values == kth)[:missing]] = True
+    return np.flatnonzero(keep)
+
+
 def apply_top_k(probs: np.ndarray, k: int) -> np.ndarray:
     """Zero everything outside the k largest probabilities, then renormalise.
 
@@ -92,70 +97,68 @@ def apply_top_k(probs: np.ndarray, k: int) -> np.ndarray:
     n = probs.size
     if k <= 0 or k >= n:
         return probs
-    kth = np.partition(probs, n - k)[n - k]
-    keep = probs > kth
-    missing = k - int(np.count_nonzero(keep))
-    if missing > 0:
-        ties = np.flatnonzero(probs == kth)
-        keep[ties[:missing]] = True
-    return _renorm(np.where(keep, probs, 0.0))
+    selected = _top_k_indices(probs, k)
+    out = np.zeros(n, dtype=np.float64)
+    out[selected] = probs[selected]
+    return _renorm(out)
 
 
 def apply_top_p(probs: np.ndarray, p: float) -> np.ndarray:
     """Keep the smallest descending prefix whose cumulative mass reaches ``p``.
-
-    ``np.argsort(kind="stable")`` breaks probability ties by token id. At least
-    one token always survives, even for ``p <= 0``.
+    Expects normalised input; stable order breaks ties by token id, one token
+    survives even for ``p <= 0``. Only the non-zero support is sorted (at most
+    k entries after ``top_k``), with a dense fast path when nothing was masked.
     """
-    probs = _f64(probs).copy()
-    n = probs.size
-    if n == 0:
-        return probs
-    order = np.argsort(-probs, kind="stable")
-    cumulative = np.cumsum(probs[order])
-    n_keep = int(np.searchsorted(cumulative, p, side="left")) + 1
-    keep = np.zeros(n, dtype=bool)
-    keep[order[: min(max(n_keep, 1), n)]] = True
-    return _renorm(np.where(keep, probs, 0.0))
+    out = _f64(probs).copy()
+    support = np.flatnonzero(out)
+    m = support.size
+    if m == 0:
+        return out
+    dense = m == out.size
+    values = out if dense else out[support]
+    order = np.argsort(-values, kind="stable")
+    cumulative = np.cumsum(values[order])
+    n_keep = min(max(int(np.searchsorted(cumulative, p, side="left")) + 1, 1), m)
+    out[(order if dense else support[order])[n_keep:]] = 0.0
+    return _renorm(out)
 
 
 def apply_min_p(probs: np.ndarray, min_p: float) -> np.ndarray:
     """Drop ``p_i < min_p * max(probs)``, then renormalise.
 
-    ``min_p <= 0`` is a no-op returning a fresh array. Run this after top_k and
-    top_p: ``build_probs`` documents that the max is the post-mask max.
+    Expects normalised input; must run after top_k/top_p (max is post-mask).
+    ``min_p <= 0`` is a no-op returning a fresh array. The max and the
+    comparison both need a full pass, so compact indexing only added overhead.
     """
-    probs = _f64(probs).copy()
-    if min_p <= 0.0 or probs.size == 0:
-        return probs
-    threshold = min_p * probs.max()
-    return _renorm(np.where(probs < threshold, 0.0, probs))
+    out = _f64(probs).copy()
+    if min_p <= 0.0 or out.size == 0:
+        return out
+    out[out < min_p * out.max()] = 0.0
+    return _renorm(out)
 
 
 def entropy_bits(probs: np.ndarray) -> float:
-    """Shannon entropy in bits; zeros are masked out before ``log2``."""
+    """Shannon entropy in bits over a normalised distribution; zeros skipped.
+    A one-hot row returns ``+0.0`` (the ``+ 0.0`` folds the ``-0.0``).
+    """
     p = _f64(probs)
     positive = p > 0.0
-    if not positive.any():
-        return 0.0
     q = p[positive]
-    return float(-np.sum(q * np.log2(q)))
+    return float(-np.sum(q * np.log2(q)) + 0.0)
 
 
 def candidates(logit_row: np.ndarray, probs: np.ndarray, k: int = 10) -> list[Candidate]:
     """Top-``k`` candidates by probability, descending, cheap on a full vocab.
 
-    ``argpartition`` selects the k largest in O(n), then only those k are
-    sorted (probability desc, token id asc), so a 151,936-wide row never pays
-    for a full argsort. ``logprob`` is ``log(prob)``.
+    Selection matches ``apply_top_k`` (ties at the cut by lowest token id), so
+    the inspector lists the tokens sampling considered.
     """
     logits = _f64(logit_row)
     p = _f64(probs)
-    n = p.size
-    k = max(0, min(int(k), n))
+    k = max(0, min(int(k), p.size))
     if k == 0:
         return []
-    top = np.argpartition(p, n - k)[n - k:]
+    top = _top_k_indices(p, k) if k < p.size else np.arange(p.size)
     top = top[np.lexsort((top, -p[top]))]
     with np.errstate(divide="ignore"):
         logprobs = np.log(p[top])
@@ -172,11 +175,10 @@ def candidates(logit_row: np.ndarray, probs: np.ndarray, k: int = 10) -> list[Ca
 
 
 def sample(probs: np.ndarray, rng: np.random.Generator) -> int:
-    """Draw one token id with a single uniform and a cumulative search.
+    """Draw one id with a single uniform and a cumulative search.
 
-    Deliberately not ``rng.choice(p=...)``: only this arithmetic is guaranteed
-    to reproduce across NumPy versions given the same PCG64 state. Raises
-    ``ValueError`` if the distribution sums to zero.
+    Not ``rng.choice(p=...)``: only this arithmetic reproduces across NumPy
+    versions given the same PCG64 state. Raises ``ValueError`` on all zeros.
     """
     p = _f64(probs)
     total = float(p.sum())
@@ -187,10 +189,8 @@ def sample(probs: np.ndarray, rng: np.random.Generator) -> int:
 
 
 def build_probs(logits: np.ndarray, cfg: SamplerConfig) -> np.ndarray:
-    """Compose the pipeline: softmax -> top_k -> top_p -> min_p -> renormalise.
-
-    ``cfg.temperature <= 0`` short-circuits the whole stochastic pipeline to the
-    greedy one-hot, so the masks cannot change a deterministic branch.
+    """Pipeline: softmax -> top_k -> top_p -> min_p -> renormalise; a
+    ``temperature <= 0`` config short-circuits to the greedy one-hot.
     """
     probs = softmax(logits, cfg.temperature)
     if cfg.temperature <= 0.0:

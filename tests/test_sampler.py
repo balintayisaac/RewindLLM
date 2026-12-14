@@ -72,6 +72,21 @@ def test_top_p_keeps_minimal_set() -> None:
     assert np.count_nonzero(apply_top_p(probs, 1.0)) == 4
 
 
+def test_top_p_ties_break_by_lowest_id() -> None:
+    # 54 tokens: four tiny ids, then a block of fifty exactly equal values.
+    # p=0.1 is reached after six of the equal values (5*0.0192 < 0.1 <=
+    # 6*0.0192), so the cut lands *inside* the tie block. Stable descending
+    # order must keep the six lowest ids of that block; an unstable sort keeps
+    # an arbitrary six and the contract silently breaks.
+    probs = np.empty(54)
+    probs[:4] = 0.01
+    probs[4:] = 0.96 / 50
+    probs /= probs.sum()
+    out = apply_top_p(probs, 0.1)
+    assert set(np.flatnonzero(out)) == {4, 5, 6, 7, 8, 9}
+    assert np.count_nonzero(out) == 6
+
+
 def test_min_p_drops_tiny() -> None:
     probs = np.array([0.6, 0.3, 0.05, 0.05])
     out = apply_min_p(probs, 0.1)
@@ -103,6 +118,19 @@ def test_candidates_sorted_descending() -> None:
         assert c.text == ""
         assert c.logit == pytest.approx(float(logits[c.token_id]))
         assert c.logprob == pytest.approx(np.log(c.prob))
+
+
+def test_candidates_ties_break_by_lowest_id() -> None:
+    # candidates() must select the same tokens apply_top_k() would: exact ties
+    # are cut by lowest token id, never by argpartition's arbitrary order.
+    all_equal = np.full(6, 1.0 / 6.0)
+    assert [c.token_id for c in candidates(np.zeros(6), all_equal, k=3)] == [0, 1, 2]
+
+    # the cut lands inside a tie block: ids 2 and 3 both hold 0.125
+    prob_row = np.array([0.5, 0.25, 0.125, 0.125])
+    got = [c.token_id for c in candidates(np.zeros(4), prob_row, k=3)]
+    assert got == [0, 1, 2]
+    assert set(got) == set(np.flatnonzero(apply_top_k(prob_row, 3)))
 
 
 def test_no_mutation_of_input() -> None:
@@ -158,6 +186,89 @@ def test_build_probs_pipeline_order() -> None:
     np.testing.assert_allclose(documented, [0.625, 0.375, 0.0, 0.0], atol=1e-12)
 
 
+def _reference_renorm(probs: np.ndarray) -> np.ndarray:
+    out = np.array(probs, dtype=np.float64, copy=True)
+    total = out.sum()
+    if total > 0.0:
+        out /= total
+    return out
+
+
+def _reference_top_k(probs: np.ndarray, k: int) -> np.ndarray:
+    out = np.array(probs, dtype=np.float64, copy=True)
+    n = out.size
+    if k <= 0 or k >= n:
+        return out
+    kth = np.partition(out, n - k)[n - k]
+    keep = out > kth
+    missing = k - int(np.count_nonzero(keep))
+    if missing > 0:
+        keep[np.flatnonzero(out == kth)[:missing]] = True
+    return _reference_renorm(np.where(keep, out, 0.0))
+
+
+def _reference_top_p(probs: np.ndarray, p: float) -> np.ndarray:
+    out = np.array(probs, dtype=np.float64, copy=True)
+    n = out.size
+    if n == 0:
+        return out
+    order = np.argsort(-out, kind="stable")
+    cumulative = np.cumsum(out[order])
+    n_keep = int(np.searchsorted(cumulative, p, side="left")) + 1
+    keep = np.zeros(n, dtype=bool)
+    keep[order[: min(max(n_keep, 1), n)]] = True
+    return _reference_renorm(np.where(keep, out, 0.0))
+
+
+def _reference_min_p(probs: np.ndarray, min_p: float) -> np.ndarray:
+    out = np.array(probs, dtype=np.float64, copy=True)
+    if min_p <= 0.0 or out.size == 0:
+        return out
+    return _reference_renorm(np.where(out < min_p * out.max(), 0.0, out))
+
+
+def _reference_build(logits: np.ndarray, cfg: SamplerConfig) -> np.ndarray:
+    probs = softmax(logits, cfg.temperature)
+    if cfg.temperature <= 0.0:
+        return probs
+    probs = _reference_top_k(probs, cfg.top_k)
+    probs = _reference_top_p(probs, cfg.top_p)
+    probs = _reference_min_p(probs, cfg.min_p)
+    return _reference_renorm(probs)
+
+
+def test_compact_masks_match_reference() -> None:
+    # The compact-support masks sort only the non-zeros; this proves they are
+    # bit-identical to a full-array reference over tie-heavy random rows.
+    rows = 600
+    rng = np.random.default_rng(20261214)
+    for row in range(rows):
+        n = int(rng.integers(1, 301))
+        temperature = float(rng.uniform(0.1, 2.0))
+        if row % 3 == 0:
+            logits = rng.integers(-2, 3, n).astype(np.float64)  # heavy ties
+        elif row % 3 == 1:
+            logits = rng.standard_normal(n)
+            logits[int(rng.integers(0, n)) :] = 0.75  # tie block
+            rng.shuffle(logits)
+        else:
+            logits = rng.standard_normal(n)
+        probs = softmax(logits, temperature)
+        cfg = SamplerConfig(
+            temperature=temperature,
+            top_k=int(rng.integers(0, n + 5)),
+            top_p=float(rng.uniform(0.0, 1.0)),
+            min_p=float(rng.uniform(0.0, 1.5)),
+        )
+        got_p = apply_top_p(probs, cfg.top_p)
+        got_m = apply_min_p(probs, cfg.min_p)
+        got_build = build_probs(logits, cfg)
+        assert np.array_equal(got_p, _reference_top_p(probs, cfg.top_p)), (row, "top_p")
+        assert np.array_equal(got_m, _reference_min_p(probs, cfg.min_p)), (row, "min_p")
+        assert np.array_equal(got_build, _reference_build(logits, cfg)), (row, "build")
+    print(f"\n{rows} rows compared bit-for-bit against the full-array reference")
+
+
 def test_sample_covers_distribution() -> None:
     probs = np.array([0.5, 0.3, 0.2])
     rng = make_rng(1234)
@@ -177,7 +288,9 @@ def test_sample_rejects_empty_distribution() -> None:
 def test_entropy_matches_manual() -> None:
     assert entropy_bits(np.array([0.5, 0.5])) == pytest.approx(1.0)
     # zeros are skipped, not fed to log2
-    assert entropy_bits(np.array([1.0, 0.0])) == pytest.approx(0.0, abs=1e-15)
+    one_hot_entropy = entropy_bits(np.array([1.0, 0.0]))
+    assert one_hot_entropy == pytest.approx(0.0, abs=1e-15)
+    assert not np.signbit(one_hot_entropy)  # 0.0, not -0.0
 
 
 def test_softmax_sums_to_one_float32() -> None:

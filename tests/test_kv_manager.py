@@ -47,6 +47,14 @@ TOKENS = [11 + (i % 40) for i in range(64)]
 OTHER = [1234 + (i % 40) for i in range(64)]
 
 
+@pytest.fixture(autouse=True)
+def _isolated_bpt_log() -> None:
+    """The once-per-model log is module state; isolation must not depend on test order."""
+    import engine.kv_manager as km
+
+    km._LOGGED_BPT.clear()
+
+
 @pytest.fixture(scope="module")
 def model(lib_dir: Path, model_path: Path) -> Model:
     load_libraries(lib_dir)
@@ -87,7 +95,7 @@ def test_snapshot_roundtrip(ctx: Context, kv: KVManager) -> None:
     assert blob.n_tokens == 20
     assert blob.epoch == 0
     assert blob.fingerprint == kv.fingerprint
-    assert 0.0 <= blob.created_ms < 1000.0
+    assert 0.0 <= blob.snapshot_ms < 1000.0
     _decode(ctx, 5, start=20)                       # scribble the KV
     kv_ms = kv.restore(0, blob)
     assert isinstance(kv_ms, float)
@@ -165,8 +173,8 @@ def test_budget_evicts_and_spills(ctx: Context, tmp_path: Path) -> None:
         manager.close()
 
 
-def test_seqpool_exhaustion() -> None:
-    pool = SeqPool(8)
+def test_seqpool_exhaustion(ctx: Context) -> None:
+    pool = SeqPool(8, ctx)
     live = [pool.acquire() for _ in range(8)]
     assert len(set(live)) == 8
     assert pool.live() == list(range(8))
@@ -325,7 +333,7 @@ def test_duplicate_snapshot_does_not_duplicate_memory(ctx: Context, kv: KVManage
 
 def test_pooled_seq_reuse_does_not_inherit_kv(ctx: Context, tmp_path: Path) -> None:
     """A reused pooled seq is a new branch: its snapshots must be new blobs."""
-    pool = SeqPool(ctx.n_seq_max, ctx=ctx)
+    pool = SeqPool(ctx.n_seq_max, ctx)
     manager = KVManager(ctx, pool=pool, spill_dir=tmp_path / "pool")
     try:
         seq = pool.acquire()
@@ -349,6 +357,57 @@ def test_pooled_seq_reuse_does_not_inherit_kv(ctx: Context, tmp_path: Path) -> N
         assert np.array_equal(manager.resume(seq, second, OTHER[15], 15), logits_b)
     finally:
         manager.close()
+
+
+def test_lease_release_bumps_epoch_and_clears_lineage(ctx: Context) -> None:
+    pool = SeqPool(ctx.n_seq_max, ctx)
+    seq = pool.acquire()
+    assert pool.lineage(seq) == "own"
+    pool.set_lineage(seq, "0.0.o:15")
+    assert pool.lineage(seq) == "0.0.o:15"
+    epoch = pool.epoch(seq)
+    pool.release(seq)
+    assert pool.epoch(seq) == epoch + 1
+    assert pool.lineage(seq) == "", "a released lease must not keep its lineage"
+    assert pool.acquire() == seq
+    assert pool.lineage(seq) == "own", "a fresh lease starts its own lineage"
+    with pytest.raises(ValueError, match="n_seq_max"):
+        SeqPool(ctx.n_seq_max + 1, ctx)
+
+
+def test_snapshot_after_foreign_restore_does_not_reuse(ctx: Context, kv: KVManager) -> None:
+    """Cells from another blob are a different identity, even at the same position."""
+    _decode(ctx, 20)
+    branch_a = kv.snapshot(0, 19)                     # lineage "own" on lease 0
+    ctx.decode(OTHER[:20], 0, 1)
+    logits_b = ctx.last_logits().copy()
+    branch_b = kv.snapshot(1, 19)
+    assert branch_a.blob_id != branch_b.blob_id
+    kv.restore_by_id(0, branch_b.blob_id)             # lease 0 now holds branch B
+    assert ctx.seq_get_size(0) == branch_b.raw_bytes
+    after = kv.snapshot(0, 19)
+    print(f"\nbranch A {branch_a.blob_id!r}, branch B {branch_b.blob_id!r}, "
+          f"after foreign restore {after.blob_id!r}")
+    assert after is not branch_a, "snapshot returned the other branch's blob"
+    assert after.blob_id != branch_a.blob_id
+    assert after.data == branch_b.data, "snapshot did not capture the restored cells"
+    assert after.n_tokens == branch_b.n_tokens == 20
+    assert np.array_equal(kv.resume_by_id(0, after.blob_id, OTHER[19], 19), logits_b)
+
+
+def test_snapshot_reuse_within_lineage_still_works(ctx: Context, kv: KVManager) -> None:
+    """The fix must keep genuine reuse, not just disable the cache."""
+    _decode(ctx, 20)
+    first = kv.snapshot(0, 19)
+    assert first.lineage == "own"
+    kv.restore_by_id(0, first.blob_id)                # same cells, same identity
+    assert kv.snapshot(0, 19) is first
+    ctx.decode([TOKENS[25]], 20, 0)                   # diverge *after* the snapshot
+    prefix = kv.snapshot(0, 19)
+    assert prefix is first, "a diverged tail invalidated the untouched prefix"
+    nxt = kv.snapshot(0, 20)
+    print(f"\nprefix {prefix.blob_id!r}, next {nxt.blob_id!r}")
+    assert nxt.blob_id != first.blob_id and nxt.n_tokens == 21
 
 
 def test_truncated_blob_rejected(ctx: Context, tmp_path: Path) -> None:
@@ -426,6 +485,62 @@ def test_snapshot_rejects_tail(ctx: Context, kv: KVManager) -> None:
     assert blob.n_tokens == 32
 
 
+def test_snapshot_rejects_pos_beyond_tail(ctx: Context, kv: KVManager) -> None:
+    """The other side: you cannot snapshot a position the sequence has not reached."""
+    _decode(ctx, 16)
+    with pytest.raises(ValueError, match="fewer than"):
+        kv.snapshot(0, 20)
+    assert kv.stats().count == 0, "the rejected snapshot registered a blob"
+    assert kv.snapshot(0, 15).n_tokens == 16     # the live tail itself is allowed
+
+
+def test_measured_bpt_drives_snapshot_bounds(ctx: Context, tmp_path: Path) -> None:
+    """The session's measured bytes/token is the authority for the bound arithmetic."""
+    _decode(ctx, 16)
+    measured = measure_kv_bytes_per_token(ctx, 0, 16)
+    tuned = KVManager(ctx, spill_dir=tmp_path / "bpt", bytes_per_token=measured)
+    wrong = KVManager(ctx, spill_dir=tmp_path / "bpt-wrong", bytes_per_token=1_000)
+    try:
+        assert tuned.snapshot(0, 15).n_tokens == 16
+        with pytest.raises(ValueError, match="beyond upto_pos"):
+            wrong.snapshot(0, 15)
+    finally:
+        tuned.close()
+        wrong.close()
+
+
+def test_foreign_same_fingerprint_blob_rejected(ctx: Context, tmp_path: Path) -> None:
+    """Two managers on one Context share a fingerprint; a foreign blob must still be
+    rejected before it mutates the context."""
+    first = KVManager(ctx, spill_dir=tmp_path / "a")
+    second = KVManager(ctx, spill_dir=tmp_path / "b")
+    try:
+        assert first.fingerprint == second.fingerprint
+        _decode(ctx, 20)
+        blob = first.snapshot(0, 19)
+        _decode(ctx, 4, start=20)
+        size = ctx.seq_get_size(0)
+        with pytest.raises(ValueError, match=blob.blob_id):
+            second.restore(0, blob)
+        assert ctx.seq_get_size(0) == size, "a rejected blob mutated the context"
+        with pytest.raises(ValueError, match=blob.blob_id):
+            second.resume(0, blob, TOKENS[19], 19)
+        assert ctx.seq_get_size(0) == size
+    finally:
+        first.close()
+        second.close()
+
+
+def test_fingerprint_includes_model_source(ctx: Context, kv: KVManager, model: Model,
+                                           model_path: Path, monkeypatch) -> None:
+    """Same dims, same library, different GGUF file => not mutually restorable."""
+    assert model.source == (str(model_path), model_path.stat().st_size)
+    assert context_fingerprint(ctx) == kv.fingerprint
+    path, size = model.source
+    monkeypatch.setattr(Model, "source", property(lambda self: (path + ".copy", size)))
+    assert context_fingerprint(ctx) != kv.fingerprint, "the file identity is not in the hash"
+
+
 def test_disk_cap_drops_lru(ctx: Context, tmp_path: Path) -> None:
     manager = KVManager(ctx, budget_bytes=64 * 1024, max_disk_bytes=300_000,
                         spill_dir=tmp_path / "cap")
@@ -452,11 +567,15 @@ def test_get_and_restore_by_id(ctx: Context, kv: KVManager) -> None:
     assert kv.get(blob.blob_id) is blob
     assert kv.get("no-such-blob") is None
     _decode(ctx, 5, start=20)
-    assert np.array_equal(kv.resume(0, blob, TOKENS[19], 19), logits)
+    assert np.array_equal(kv.resume_by_id(0, blob.blob_id, TOKENS[19], 19), logits)
     _decode(ctx, 5, start=20)
     kv.restore_by_id(0, blob.blob_id)
     with pytest.raises(KeyError):
         kv.restore_by_id(0, "no-such-blob")
+    with pytest.raises(KeyError):
+        kv.resume_by_id(0, "no-such-blob", TOKENS[19], 19)
+    with pytest.raises(ValueError, match="hole"):
+        kv.resume_by_id(0, blob.blob_id, TOKENS[24], 24)
 
 
 def test_stats_reset_on_close(ctx: Context, tmp_path: Path) -> None:

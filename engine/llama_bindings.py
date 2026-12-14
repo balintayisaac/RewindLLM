@@ -367,6 +367,15 @@ class Model:
         return _read_string(lambda b, s: _L.llama_model_desc(model, b, s), "model description")
 
     @property
+    def source(self) -> tuple[str, int]:
+        """``(path, file size)`` — the weights identity a KV blob is only valid for.
+
+        Two GGUFs with identical dimensions produce different logits; without the
+        file identity in the KV fingerprint they would be mutually restorable.
+        """
+        return (self._path, os.stat(self._path).st_size)
+
+    @property
     def meta(self) -> dict[str, str]:
         """Every key/value pair in the GGUF metadata, in file order."""
         model = self._h()

@@ -15,6 +15,9 @@ read; discarding that return value made ``restore`` a silent no-op. Both the
 binding and this manager now raise on any length mismatch.
 Restore order is load-bearing (§7.4): ``seq_rm(pos+1)`` -> ``set_data`` ->
 ``seq_rm(pos)`` -> decode the last token.
+
+Invariant: a blob id identifies the cells under (lease, epoch, lineage, pos), and
+lineage changes whenever a different blob's cells are loaded into the lease.
 """
 from __future__ import annotations
 
@@ -41,11 +44,18 @@ MIN_MEASURE_TOKENS = 16          # below this the state header inflates B/token
 SNAPSHOT_EVERY_MAX = 64          # usability floor, not a budget guarantee
 RAM_FRACTION = 0.35
 PREFIX_TOLERANCE_DIVISOR = 8     # prefix check slack is 1/8 of one predicted token
+STATE_HEADER_BYTES = 588         # fixed state-blob header, measured on b6500
+STATE_HEADER_PER_SEQ = 4         # plus 4 B per sequence slot
 
 
 @dataclass
 class KVBlob:
-    """One sequence state. ``data`` is **raw** bytes; ``None`` means disk-only."""
+    """One sequence state. ``data`` is **raw** bytes; ``None`` means disk-only.
+
+    ``snapshot_ms`` is how long the snapshot took, in milliseconds (a cost, not a
+    wall-clock time: ``TokenNode.created_ms`` is the timestamp and the two names
+    must not be confused).
+    """
 
     blob_id: str
     seq_id: int
@@ -56,9 +66,10 @@ class KVBlob:
     pins: int = 0
     last_used: float = 0.0
     epoch: int = 0
+    lineage: str = "own"
     fingerprint: str = ""
     n_tokens: int = 0
-    created_ms: float = 0.0
+    snapshot_ms: float = 0.0
 
 
 @dataclass
@@ -78,23 +89,28 @@ class MemoryBudgetError(RuntimeError):
 
 
 class SeqPool:
-    """Leases the ``n_seq_max`` sequence ids; every lease is an epoch.
+    """Leases the ``n_seq_max`` sequence ids; every lease is an (epoch, lineage).
 
-    ``release`` wipes the sequence and bumps its epoch, so no cell can leak into
-    the next lease and a snapshot id can never collide with the previous branch.
+    ``release`` wipes the sequence, bumps its epoch and clears its lineage, so no
+    cell can leak into the next lease and a snapshot id can never collide with the
+    previous branch. ``ctx`` is required: a pool that cannot wipe is a stale-cell
+    bug waiting to happen.
     """
 
-    def __init__(self, n_seq_max: int = 8, ctx: Context | None = None) -> None:
-        if n_seq_max <= 0:
-            raise ValueError(f"n_seq_max must be positive, got {n_seq_max}")
+    def __init__(self, n_seq_max: int, ctx: Context) -> None:
+        if n_seq_max <= 0 or n_seq_max > ctx.n_seq_max:
+            raise ValueError(f"n_seq_max must be in 1..{ctx.n_seq_max} for this context, "
+                             f"got {n_seq_max}")
         self._n, self._ctx = int(n_seq_max), ctx
         self._live: set[int] = set()
         self._epochs = [0] * self._n
+        self._lineages = ["own"] * self._n
 
     def acquire(self) -> int:
         for seq in range(self._n):
             if seq not in self._live:
                 self._live.add(seq)
+                self._lineages[seq] = "own"       # decoded from its own start
                 return seq
         raise RuntimeError(f"seq pool exhausted: {self._n}/{self._n} sequences live")
 
@@ -102,13 +118,20 @@ class SeqPool:
         seq = int(seq)
         if seq not in self._live:
             raise ValueError(f"seq {seq} is not live in this pool")
-        if self._ctx is not None:
-            self._ctx.seq_rm(seq, 0, -1)          # no stale cells survive a lease
+        self._ctx.seq_rm(seq, 0, -1)              # no stale cells survive a lease
         self._live.discard(seq)
         self._epochs[seq] += 1
+        self._lineages[seq] = ""
 
     def epoch(self, seq: int) -> int:
         return self._epochs[int(seq)]
+
+    def lineage(self, seq: int) -> str:
+        """Which cells the lease holds: ``"own"``, a blob id, or ``""`` when released."""
+        return self._lineages[int(seq)]
+
+    def set_lineage(self, seq: int, lineage: str) -> None:
+        self._lineages[int(seq)] = lineage
 
     def live(self) -> list[int]:
         return sorted(self._live)
@@ -192,7 +215,7 @@ def resolve_bpt(predicted: int, measured: int | None,
 def context_fingerprint(ctx: Context) -> str:
     """Short sha256 over everything a state blob must not be portable across."""
     m = ctx.model
-    parts = (m.desc, m.n_layer, m.n_head_kv, m.n_embd, m.head_dim,
+    parts = (m.source, m.desc, m.n_layer, m.n_head_kv, m.n_embd, m.head_dim,
              ctx.n_ctx, ctx.n_seq_max, library_info())
     return hashlib.sha256("|".join(str(p) for p in parts).encode("utf-8")).hexdigest()[:16]
 
@@ -203,7 +226,8 @@ class KVManager:
     def __init__(self, ctx: Context, budget_bytes: int = DEFAULT_BUDGET_BYTES,
                  spill_dir: Path = DEFAULT_SPILL_DIR, pool: SeqPool | None = None,
                  max_disk_bytes: int = DEFAULT_MAX_DISK_BYTES,
-                 fingerprint: str | None = None) -> None:
+                 fingerprint: str | None = None,
+                 bytes_per_token: int | None = None) -> None:
         if budget_bytes <= 0 or max_disk_bytes <= 0:
             raise ValueError(f"invalid budgets: budget_bytes={budget_bytes} "
                              f"max_disk_bytes={max_disk_bytes}")
@@ -211,22 +235,63 @@ class KVManager:
         self._budget, self._max_disk = int(budget_bytes), int(max_disk_bytes)
         self._spill_dir = Path(spill_dir)
         self._fingerprint = fingerprint or context_fingerprint(ctx)
+        self._bytes_per_token = int(bytes_per_token) if bytes_per_token else None
         self._blobs: OrderedDict[str, KVBlob] = OrderedDict()
+        self._own_lineage: dict[int, str] = {}       # used when there is no SeqPool
+        self._tags: dict[str, str] = {}              # lineage id -> short unique tag
         self._evictions = self._hits = self._disk_capped = 0
 
     @property
     def fingerprint(self) -> str:
         return self._fingerprint
 
+    def _bpt(self) -> int:
+        """Measured bytes/token when the session supplied it, else the arithmetic one."""
+        if self._bytes_per_token is not None:
+            return self._bytes_per_token
+        m = self._ctx.model
+        return predict_kv_bytes_per_token(m.n_layer, m.n_head_kv, m.head_dim)
+
+    def _lease(self, seq_id: int) -> tuple[int, str]:
+        """(epoch, lineage) of the lease: what cells this sequence currently holds."""
+        if self._pool is not None:
+            return self._pool.epoch(seq_id), self._pool.lineage(seq_id) or "own"
+        return 0, self._own_lineage.get(int(seq_id), "own")
+
+    def _set_lineage(self, seq_id: int, lineage: str) -> None:
+        if self._pool is not None:
+            self._pool.set_lineage(seq_id, lineage)
+        else:
+            self._own_lineage[int(seq_id)] = lineage
+
+    def _lineage_tag(self, lineage: str) -> str:
+        """A short tag that is unique for distinct lineages (hash first, suffix on a clash)."""
+        tag = self._tags.get(lineage)
+        if tag is None:
+            tag = hashlib.sha256(lineage.encode("utf-8")).hexdigest()[:8]
+            while tag == "o" or tag in self._tags.values():
+                tag += "x"
+            self._tags[lineage] = tag
+        return tag
+
+    def _blob_id(self, seq_id: int, epoch: int, lineage: str, upto_pos: int) -> str:
+        if lineage == "own":
+            return f"{seq_id}.{epoch}.o:{upto_pos}"
+        same = self._blobs.get(lineage)
+        if same is not None and same.upto_pos == upto_pos:
+            return lineage                  # the lease holds exactly this blob's cells
+        return f"{seq_id}.{epoch}.{self._lineage_tag(lineage)}:{upto_pos}"
+
+    # -- snapshots ---------------------------------------------------------
     def snapshot(self, seq_id: int, upto_pos: int) -> KVBlob:
         """Capture seq cells **``[0, upto_pos]``** (raw in memory, LZ4 on disk)."""
         if upto_pos < 0:
             raise ValueError(f"upto_pos must be >= 0, got {upto_pos}")
         t0 = time.perf_counter()
-        epoch = self._pool.epoch(seq_id) if self._pool is not None else 0
-        blob_id = f"{seq_id}.{epoch}:{upto_pos}"
+        epoch, lineage = self._lease(seq_id)
+        blob_id = self._blob_id(seq_id, epoch, lineage, upto_pos)
         existing = self._blobs.get(blob_id)
-        if existing is not None:            # same prefix, same epoch: real reuse
+        if existing is not None:           # same cells under (lease, epoch, lineage, pos)
             self._hits += 1
             existing.last_used = time.monotonic()
             self._blobs.move_to_end(blob_id)
@@ -234,18 +299,24 @@ class KVManager:
         raw = self._ctx.seq_get_data(seq_id)
         if not raw:
             raise RuntimeError(f"seq {seq_id} produced an empty state blob")
-        m = self._ctx.model
-        bpt = predict_kv_bytes_per_token(m.n_layer, m.n_head_kv, m.head_dim)
-        expected = (upto_pos + 1) * bpt + 588 + 4 * self._ctx.n_seq_max
-        if len(raw) > expected + max(64, bpt // PREFIX_TOLERANCE_DIVISOR):
+        bpt = self._bpt()
+        header = STATE_HEADER_BYTES + STATE_HEADER_PER_SEQ * self._ctx.n_seq_max
+        expected = (upto_pos + 1) * bpt + header
+        tolerance = max(64, bpt // PREFIX_TOLERANCE_DIVISOR)
+        if len(raw) > expected + tolerance:
             raise ValueError(
                 f"sequence {seq_id} has cells beyond upto_pos={upto_pos}: state is {len(raw):,} B, "
                 f"a {upto_pos + 1}-token prefix is ~{expected:,} B; truncate first")
+        if len(raw) < expected - tolerance:
+            raise ValueError(
+                f"sequence {seq_id} has fewer than {upto_pos + 1} cells: state is {len(raw):,} B, "
+                f"a {upto_pos + 1}-token prefix is ~{expected:,} B; decode the missing tokens "
+                "first")
         blob = KVBlob(blob_id=blob_id, seq_id=int(seq_id), upto_pos=int(upto_pos),
                       raw_bytes=len(raw), data=raw, disk_path=None, pins=0,
-                      last_used=time.monotonic(), epoch=epoch, fingerprint=self._fingerprint,
-                      n_tokens=int(upto_pos) + 1,
-                      created_ms=(time.perf_counter() - t0) * 1e3)
+                      last_used=time.monotonic(), epoch=epoch, lineage=lineage,
+                      fingerprint=self._fingerprint, n_tokens=int(upto_pos) + 1,
+                      snapshot_ms=(time.perf_counter() - t0) * 1e3)
         self._blobs[blob_id] = blob
         self.enforce_budget()
         return blob
@@ -253,7 +324,7 @@ class KVManager:
     def restore(self, seq_id: int, blob: KVBlob) -> float:
         """Put the blob's cells back; returns the seconds spent in the KV calls
         (disk decompression is I/O and happens before the timer)."""
-        self._check_fingerprint(blob)
+        self._check_blob(blob)
         data = self._materialise(blob)
         if len(data) != blob.raw_bytes:
             raise RuntimeError(f"blob {blob.blob_id} is truncated: {len(data):,} B of "
@@ -262,6 +333,7 @@ class KVManager:
         self._ctx.seq_rm(seq_id, blob.upto_pos + 1, -1)
         self._ctx.seq_set_data(data, seq_id)
         elapsed = time.perf_counter() - t0
+        self._set_lineage(seq_id, blob.blob_id)     # only after the C call succeeded
         blob.last_used = time.monotonic()
         self._blobs.move_to_end(blob.blob_id)
         return elapsed
@@ -270,17 +342,27 @@ class KVManager:
         """Restore, then rebuild logits for ``last_pos`` with exactly one forward pass."""
         if last_pos < 0:
             raise ValueError(f"last_pos must be >= 0, got {last_pos}")
+        if last_pos > blob.upto_pos:
+            raise ValueError(
+                f"last_pos={last_pos} is beyond blob {blob.blob_id} "
+                f"(upto_pos={blob.upto_pos}): restoring would leave a hole")
         self.restore(seq_id, blob)               # fingerprint-checked, cells .. upto_pos
         self._ctx.seq_rm(seq_id, int(last_pos), -1)   # free the cell we will re-create
         self._ctx.decode([int(last_token)], int(last_pos), seq_id)
         return self._ctx.last_logits()
 
-    def _check_fingerprint(self, blob: KVBlob) -> None:
+    def _check_blob(self, blob: KVBlob) -> None:
+        """Provenance and ownership, before anything that can mutate the context."""
         if blob.fingerprint != self._fingerprint:
             raise ValueError(
                 f"blob {blob.blob_id} has fingerprint {blob.fingerprint!r} but this manager "
                 f"is {self._fingerprint!r}: blobs are not portable across models, contexts, "
                 "n_ctx or n_seq_max")
+        if self._blobs.get(blob.blob_id) is not blob:
+            raise ValueError(
+                f"blob {blob.blob_id} is not registered with this manager: it belongs to "
+                "another manager, and restoring it would change the context before the "
+                "bookkeeping could fail")
 
     def _materialise(self, blob: KVBlob) -> bytes:
         """Live raw data (a hit) or a lazy reload of the LZ4 spill file."""
@@ -309,6 +391,13 @@ class KVManager:
         if (blob := self._blobs.get(blob_id)) is None:
             raise KeyError(blob_id)
         return self.restore(seq_id, blob)
+
+    def resume_by_id(self, seq_id: int, blob_id: str, last_token: int,
+                     last_pos: int) -> np.ndarray:
+        """``resume`` by id, so the tracer never has to call ``get`` first."""
+        if (blob := self._blobs.get(blob_id)) is None:
+            raise KeyError(blob_id)
+        return self.resume(seq_id, blob, last_token, last_pos)
 
     def drop(self, blob_id: str) -> None:
         """Forget a blob and delete its spill file; unknown ids are a no-op."""

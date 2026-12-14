@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Fetched llama.cpp binaries, headers, weights — never vendored in git
+third_party/llama-b6500/
+third_party/models/
+third_party/downloads/
+*.zip
+
+# Runtime state
+.rewind/
+reports/
+*.sqlite
+
+# Node
+node_modules/
+ui/dist/

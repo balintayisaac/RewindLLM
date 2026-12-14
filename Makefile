@@ -1,0 +1,43 @@
+PY ?= .venv/bin/python
+UV ?= uv
+MODEL ?= /home/isaacb/Syntara/models/syntara-draft-0.5b-q8_0.gguf
+
+.PHONY: help setup llama test gate bench dev ui-install ui-dev ui-build clean
+
+help:
+	@echo "setup       create .venv and install dependencies"
+	@echo "llama       fetch/verify the pinned llama.cpp b6500 bundle"
+	@echo "test        run the suite (gate tests must not skip)"
+	@echo "bench       print snapshot/restore latency table"
+	@echo "dev         run the API server"
+	@echo "ui-install  npm install for ui/"
+	@echo "ui-dev      run the Vite dev server"
+	@echo "ui-build    typecheck + build the UI"
+
+setup:
+	$(UV) venv --python 3.14
+	$(UV) pip install -r requirements.txt
+
+llama:
+	bash scripts/fetch_llama.sh
+
+test:
+	REWINDLLM_MODEL=$(MODEL) $(PY) -m pytest
+
+bench:
+	REWINDLLM_MODEL=$(MODEL) $(PY) scripts/bench_restore.py
+
+dev:
+	REWINDLLM_MODEL=$(MODEL) $(PY) -m server.main
+
+ui-install:
+	cd ui && npm install
+
+ui-dev:
+	cd ui && npm run dev
+
+ui-build:
+	cd ui && npm run build
+
+clean:
+	rm -rf .pytest_cache .ruff_cache engine/__pycache__ server/__pycache__ tests/__pycache__

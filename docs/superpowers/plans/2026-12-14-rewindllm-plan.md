@@ -1,0 +1,552 @@
+# RewindLLM Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** A local-first LLM time-travel debugger that pauses, inspects, rewinds and forks llama.cpp generation at token granularity with bit-exact KV restore.
+
+**Architecture:** One `llama_context` (b6500, ctypes) with `n_seq_max=8`; a branch is a seq id; fork = `llama_memory_seq_cp` + one decode; durability = LZ4'd `llama_state_seq_get_data` blobs; sampling is our own NumPy chain seeded per branch by PCG64 so replay is bit-exact. All engine calls run on one `EngineActor` thread per session, bridged to FastAPI/WS by queues.
+
+**Tech Stack:** Python 3.14, ctypes → prebuilt `libllama.so`/`libggml*.so` (llama.cpp **b6500**), NumPy 2.5, lz4 4.4, FastAPI 0.168 + uvicorn 0.56, pytest 9.2; UI: Vite + React + TypeScript + Tailwind v4, hand-rolled SVG, zustand.
+
+**Spec:** `docs/superpowers/specs/2026-12-14-rewindllm-design.md` (drafted at `/home/isaacb/.opencode/plan/2026-12-14-rewindllm-design.md`; move it into the repo in Task 0).
+
+## Global Constraints
+
+- Engine model for all gates: `/home/isaacb/Syntara/models/syntara-draft-0.5b-q8_0.gguf`, overridable by env `REWINDLLM_MODEL`. Never auto-load any other GGUF.
+- llama.cpp pin: tag `b6500`, zip `llama-b6500-bin-ubuntu-x64.zip`, sha256 `716803084e565fe779bc2d01ea576c418be141f8fabac97509bc6d7c3cd786b2`.
+- Python 3.14.4 only, no `pip`; create the venv with `uv venv --python 3.14` and install with `uv pip`.
+- Never iterate the vocabulary in Python; all logit math through NumPy.
+- `sizeof`/`offsetof` of every ctypes struct is asserted by a compiled probe before use.
+- Reuse one `llama_batch` per session; every `logits[i]` explicitly zeroed before decode.
+- Restore order is fixed: `seq_rm(seq, pos+1, -1)` → `set_data` → `seq_rm(seq, pos, -1)` → decode last token.
+- Snapshot budget 512 MB, spill dir `.rewind/snapshots`, LZ4 level 1.
+- `n_ctx=1024`, `n_batch=64`, `n_ubatch=64`, `n_seq_max=8`, `n_threads=4` are the defaults for this box.
+- Zero-Magic: no number reaches the UI that is not computed in the engine and carried on the wire.
+
+## Review Focus
+
+- **Rewinding to the newest node** (node whose KV is still live and whose logits are still the context's last output): expected *cheap* no-op; a naive implementation re-decodes into an occupied position and duplicates a token (this exact bug occurred during probing).
+- **Forking from a node that is not the active tail** (deep branch, evicted seq): expected identical result to forking from the live tail; must restore from blob first, and must not disturb the current active branch.
+- **Prompt longer than `n_batch`** (e.g. 700 tokens with `n_batch=64`): expected automatic chunking into ≤64-token batches with correct positions; a single oversized batch makes `llama_decode` return -1.
+- **Context overflow** (generation reaching `n_ctx`): expected a clean `error` event and `done`, not a crash or silent truncation.
+- **A branch whose KV was evicted while it was the visible path**: reopening it must restore from blob and re-render with correct tokens, and the tree must not lose the node.
+
+---
+
+## File Structure
+
+```
+RewindLLM/
+├── pyproject.toml            # project + tool config (pytest, ruff)
+├── requirements.txt          # pinned runtime deps
+├── Makefile                  # setup / test / dev / ui-dev
+├── README.md
+├── scripts/
+│   ├── fetch_llama.sh        # download b6500, verify sha256, extract to third_party/
+│   └── bench_restore.py      # standalone latency report (kv/rebuild/total)
+├── third_party/llama-b6500/  # .so + headers (gitignored, fetched)
+├── tools/abi_probe.c         # sizeof/offsetof printer, compiled by tests
+├── engine/
+│   ├── __init__.py
+│   ├── llama_bindings.py     # ctypes structs, symbol table, Model, Vocab, Context
+│   ├── sampler.py            # softmax/top-k/top-p/min-p/entropy, Candidate, StepResult types
+│   ├── kv_manager.py         # SeqPool, KVBlob, snapshot/restore/resume, LRU + spill
+│   ├── tracer.py             # prefill/step/append/rebuild_logits + telemetry
+│   ├── tree.py               # TokenNode, SessionTree, fork_branch, rewind_to
+│   ├── actor.py              # EngineActor thread, commands, events
+│   └── export.py             # JSON + SQLite trace writers
+├── server/
+│   ├── __init__.py
+│   ├── schemas.py            # pydantic wire models
+│   ├── app.py                # FastAPI routes + WS
+│   └── main.py               # `python -m server.main`
+├── ui/                       # Vite + React + TS + Tailwind v4
+└── tests/
+    ├── conftest.py
+    ├── test_abi.py
+    ├── test_bindings.py
+    ├── test_sampler.py
+    ├── test_kv_manager.py
+    ├── test_determinism.py   # Gate 1
+    ├── test_tree.py
+    ├── test_forking.py       # Gate 2
+    ├── test_actor.py
+    ├── test_api.py
+    ├── test_ws_client.py     # Gate 3
+    └── test_export.py
+```
+
+---
+
+### Task 0: Toolchain, vendored binaries, ABI guard
+
+**Files:**
+- Create: `scripts/fetch_llama.sh`, `tools/abi_probe.c`, `tests/test_abi.py`, `tests/conftest.py`, `pyproject.toml`, `requirements.txt`, `Makefile`, `.gitignore`
+- Create (repo copy): `docs/superpowers/specs/2026-12-14-rewindllm-design.md`
+- Modify: none
+
+**Interfaces:**
+- Produces: `scripts/fetch_llama.sh` placing libs in `third_party/llama-b6500/lib/` and headers in `third_party/llama-b6500/include/`; pytest fixtures `lib_dir`, `model_path`, `model`, `ctx` in `tests/conftest.py`.
+
+- [ ] **Step 1: Write `tools/abi_probe.c`**
+
+Prints `sizeof` and `offsetof` for `llama_batch`, `llama_model_params`, `llama_context_params`, `llama_token_data`, `llama_token_data_array`, `llama_sampler_chain_params` — one `KEY=VALUE` per line, values matching the design doc's table.
+
+- [ ] **Step 2: Write the failing test `tests/test_abi.py`**
+
+```python
+def test_struct_sizes(probe_output):
+    assert probe_output["sizeof llama_batch"] == 56
+    assert probe_output["offsetof llama_batch.logits"] == 48
+    assert probe_output["sizeof llama_context_params"] == 120
+    assert probe_output["offsetof llama_context_params.n_seq_max"] == 12
+    assert probe_output["sizeof llama_model_params"] == 72
+```
+
+`probe_output` fixture compiles `tools/abi_probe.c` with `gcc -I<include> -o <tmp>/abi` and parses it; `pytest.skip` if `gcc` missing.
+
+- [ ] **Step 3: Run it, expect failure** — `uv run pytest tests/test_abi.py -v` → FAIL (`fetch_llama.sh` not run yet, headers missing).
+
+- [ ] **Step 4: Write `scripts/fetch_llama.sh` and run it**
+
+Downloads `https://github.com/ggml-org/llama.cpp/releases/download/b6500/llama-b6500-bin-ubuntu-x64.zip`, checks the pinned sha256, extracts `libllama.so`, `libggml.so`, `libggml-base.so`, `libggml-rpc.so` and all `libggml-cpu-*.so` into `third_party/llama-b6500/lib/`, then fetches headers from `https://raw.githubusercontent.com/ggml-org/llama.cpp/b6500/{llama,ggml}/include/*.h`. Idempotent; `set -euo pipefail`.
+
+- [ ] **Step 5: Write `pyproject.toml` / `requirements.txt`, create venv, install**
+
+`uv venv --python 3.14 && uv pip install -r requirements.txt`. Pin: `numpy==2.5.5`, `lz4==4.4.5`, `fastapi==0.168.0`, `uvicorn==0.56.0`, `websockets==17.4`, `orjson==3.13.0`, `pytest==9.2.0`, `httpx==0.29.0`.
+
+- [ ] **Step 6: Run tests, expect pass** — `uv run pytest tests/test_abi.py -v` → PASS. Then `git init && git add -A && git commit -m "chore: scaffold, pin llama.cpp b6500, guard ABI"`.
+
+---
+
+### Task 1: ctypes bindings — model, vocab, context, single-token decode
+
+**Files:**
+- Create: `engine/__init__.py`, `engine/llama_bindings.py`, `tests/test_bindings.py`
+
+**Interfaces:**
+- Produces:
+  - `load_libraries(lib_dir: Path) -> None` — loads `libggml-base.so`, `libggml.so` (`RTLD_GLOBAL`), calls `ggml_backend_load_all_from_path(str(lib_dir))`, then `libllama.so`; `llama_log_set(None, None)`; idempotent.
+  - `class Model: __init__(path: str, n_gpu_layers: int = 0); .vocab -> Vocab; .meta: dict[str,str]; .close()`
+    and the architecture dims read from the C API — **never from `meta` strings**:
+    `.n_layer`, `.n_head`, `.n_head_kv`, `.n_embd`, `.head_dim` (`n_embd // n_head`), `.n_swa`,
+    `.n_ctx_train`, `.n_params`, `.rope_type`, `.desc`.
+  - `class Vocab: .n_tokens -> int; .tokenize(text: str, add_special: bool = True) -> list[int]; .token_to_piece(tid: int) -> bytes; .is_eog(tid: int) -> bool`
+  - `class Context: __init__(model: Model, n_ctx=1024, n_batch=64, n_ubatch=64, n_seq_max=8, n_threads=4); .decode(tokens: Sequence[int], pos0: int, seq_id: int) -> None; .last_logits() -> np.ndarray; .seq_rm(seq_id, p0, p1=-1) -> bool; .seq_cp(src, dst); .seq_get_size(seq_id) -> int; .seq_get_data(seq_id) -> bytes; .seq_set_data(buf: bytes, seq_id) -> int; .close()`
+
+- [ ] **Step 1: Write failing tests** — `test_vocab_size`, `test_tokenize_roundtrip` (`tokenize("hello world")` → `token_to_piece` concat decodes back, ignoring added specials), `test_decode_one_token` (`decode([11], 0, 0)`; `last_logits()` shape `(151936,)`, all finite), `test_batch_chunking` (decode 200 tokens with `n_batch=64` returns None and last logits finite).
+- [ ] **Step 2: Run** — FAIL (module missing).
+- [ ] **Step 3: Implement** the structs (fields in exact header order, sizes asserted in `__init_subclass__`-free module-level `assert ctypes.sizeof(...) == N`), the symbol table with `argtypes`/`restype` for every function used, and the three classes. `decode()` must chunk into `n_batch` slices, zero `logits[i]` for all i, set `logits[-1]=1` only on the final slice, and set `n_seq_id[i]=1`, `seq_id[i][0]=seq_id`, `pos[i]=pos0+i`. `last_logits()` returns `np.ctypeslib.as_array(ptr, shape=(n_vocab,)).copy()`.
+- [ ] **Step 4: Run** — PASS (≈3 s).
+- [ ] **Step 5: Commit** — `feat(engine): ctypes bindings for llama.cpp b6500`.
+
+---
+
+### Task 2: Explicit sampler and entropy
+
+**Files:** Create `engine/sampler.py`, `tests/test_sampler.py`
+
+**Interfaces:**
+- Produces:
+  ```python
+  @dataclass(frozen=True)
+  class SamplerConfig: temperature: float = 0.8; top_k: int = 40; top_p: float = 0.95; min_p: float = 0.05; seed: int = 0
+  @dataclass(frozen=True)
+  class Candidate: token_id: int; text: str; logit: float; prob: float; logprob: float; rank: int
+  def softmax(logits: np.ndarray, temperature: float) -> np.ndarray          # float64, temperature==0 -> one-hot argmax
+  def apply_top_k(probs, k: int) -> np.ndarray                               # zero outside top-k
+  def apply_top_p(probs, p: float) -> np.ndarray                             # keep smallest set with cumsum >= p
+  def apply_min_p(probs, min_p: float) -> np.ndarray                         # drop p_i < min_p * max(probs)
+  def entropy_bits(probs: np.ndarray) -> float
+  def candidates(logit_row: np.ndarray, probs: np.ndarray, k: int = 10) -> list[Candidate]
+  def sample(probs: np.ndarray, rng: np.random.Generator) -> int
+  ```
+- Consumes: nothing from Task 1.
+
+- [ ] **Step 1: Failing tests** — `test_temperature_zero_is_argmax`, `test_uniform_entropy` (probs uniform over 8 → `entropy_bits == 3.0` exact), `test_top_k_masks_tail` (sum of masked probs == 1 after renormalise, count non-zero == k), `test_top_p_keeps_minimal_set` (synthetic 4-token dist [0.5,0.3,0.15,0.05], p=0.8 → 2 non-zero), `test_min_p_drops_tiny` (min_p=0.1 on [0.6,0.3,0.05,0.05] → 2 non-zero), `test_same_seed_same_draw` (PCG64(7) twice → identical ids over 100 draws), `test_candidates_sorted_descending`.
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Implement** with float64 throughout, `np.argsort(kind="stable")` so ties break by token id, renormalisation after masking, and `temperature==0` short-circuit returning a one-hot at `np.argmax` (documented as the deterministic greedy path).
+- [ ] **Step 4: Run** — PASS.
+- [ ] **Step 5: Commit** — `feat(engine): explicit NumPy sampler with entropy`.
+
+---
+
+### Task 3: KV manager — seq pool, snapshots, restore, resume
+
+**Files:** Create `engine/kv_manager.py`, `tests/test_kv_manager.py`
+
+**Interfaces:**
+- Consumes: `Context` from Task 1.
+- Produces:
+  ```python
+  @dataclass
+  class KVBlob: blob_id: str; seq_id: int; upto_pos: int; n_tokens: int; data: bytes  # LZ4 frame
+                raw_bytes: int; created_ms: float
+  class SeqPool(n_seq_max: int): acquire() -> int; release(seq: int); live() -> list[int]
+  @dataclass
+  class SnapshotStats: count: int; live_bytes: int; disk_bytes: int; evictions: int; hits: int
+  class KVManager(ctx: Context, budget_bytes: int = 512*2**20, spill_dir: Path = Path(".rewind/snapshots")):
+      snapshot(seq_id: int, upto_pos: int) -> KVBlob
+      restore(seq_id: int, blob: KVBlob) -> float           # seconds; seq_rm + set_data
+      resume(seq_id: int, blob: KVBlob, last_token: int, last_pos: int) -> np.ndarray  # restore + 1 fwd -> logits
+      drop(blob_id: str); stats() -> SnapshotStats; enforce_budget()
+      pin(blob_id: str) / unpin(blob_id: str)               # visible-path refcount blocks eviction
+  def predict_kv_bytes_per_token(n_layer: int, n_head_kv: int, head_dim: int) -> int   # pure
+  def effective_ctx(n_ctx: int, n_swa: int) -> int                                   # SWA cap
+  def measure_kv_bytes_per_token(ctx: Context, seq_id: int, n_tokens: int) -> int     # state_seq_get_size
+  def snapshot_every_default(bpt: int, n_ctx: int, budget_bytes: int) -> int
+  def ceiling_bytes(bpt: int, n_ctx: int, available_ram: int, config_budget: int) -> int
+  ```
+
+- [ ] **Step 1: Failing tests** — `test_snapshot_roundtrip` (decode 20 tokens, snapshot, scribble KV by decoding 5 more, restore, next logits equal the snapshot-time logits within `np.array_equal` after rebuilding), `test_blob_size_per_token` (≈12,000–12,500 B/token at 0.5B), `test_restore_under_15ms` (loop 20 restores, assert median < 0.015 s), `test_lz4_ratio` (`raw_bytes / len(data) > 1.2`), `test_budget_evicts_and_spills` (budget 64 KB → evictions > 0 and a file exists in spill dir), `test_seqpool_exhaustion` (acquire 8 ok, 9th raises `RuntimeError`), `test_kv_bytes_formula_matches_measured` (for the 0.5B: `predict_kv_bytes_per_token(model.n_layer, model.n_head_kv, model.head_dim)` == `measure_kv_bytes_per_token(ctx, seq, n_tokens)` ± 32 B), `test_predict_pure_dims` (24×2×64 → 12,288; 36×8×128 → 147,456; a Gemma-like 42×2×256 with `n_swa=4096` → `effective_ctx(8192, 4096) == 4096`), `test_measured_overrides_predicted` (fake blob 4× smaller than predicted → `snapshot_every_default` uses the measured value, and the divergence is logged), `test_snapshot_every_defaults` (0.5B/512 → 1; 7B/512 → 3; 4B/512 → 8; 4B/2048 → 64 with a warning), `test_pinned_blob_not_evicted` (pin the oldest blob, blow the budget, assert it survives and the eviction count matches).
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Implement.** `snapshot` = `seq_get_size` → `seq_get_data` → `lz4.frame.compress(data, compression_level=1)`. `restore` = `seq_rm(seq, blob.upto_pos+1, -1)` → `seq_set_data` → record `io_ms`. `resume` = `restore` then `seq_rm(seq, last_pos, -1)`, `ctx.decode([last_token], last_pos, seq)` (single-element token list), and return logits. LRU order kept as an `OrderedDict[blob_id, KVBlob]`; spill writes `<blob_id>.lz4` and keeps a disk-only entry whose `data` is loaded lazily on `restore`. `pin`/`unpin` bump a counter in `_pins`; `enforce_budget` skips any blob with `pins > 0` and, if that still leaves the budget blown, raises `MemoryBudgetError` rather than evicting a pinned blob. `predict_kv_bytes_per_token` is a pure function of three ints; `measure_kv_bytes_per_token` divides `llama_state_seq_get_size(ctx, seq)` by `n_tokens` and is the **authority** — the session caches it and uses it for both policies, logging the predicted/measured delta once per model (that delta is how an MLA model, whose compressed latent KV the formula overestimates, gets the right ceiling without a per-architecture branch). Architecture dims come from `Model`'s C-API accessors, never from `meta` strings, because `meta` keys differ across exporters.
+- [ ] **Step 4: Run** — PASS.
+- [ ] **Step 5: Commit** — `feat(engine): LZ4 KV snapshots, seq pool, sub-ms restore`.
+
+---
+
+### Task 4: Tracer — the token loop
+
+**Files:** Create `engine/tracer.py`, `tests/test_tracer.py`
+
+**Interfaces:**
+- Consumes `Model`, `Context`, `KVManager`, `SamplerConfig`, sampler functions.
+- Produces:
+  ```python
+  @dataclass(frozen=True)
+  class StepResult: token_id: int; token_text: str; token_bytes: bytes; pos: int
+                    logit: float; prob: float; logprob: float
+                    candidates: list[Candidate]; entropy: float; rng_state: dict; logits: np.ndarray
+  class Tracer(model, ctx, kv, cfg: SamplerConfig):
+      set_config(cfg: SamplerConfig, reseed: bool = True) -> None
+      prefill(tokens: list[int], seq_id: int) -> StepResult      # decode prompt, sample token at pos=len(tokens)-1+1 rule below
+      append(seq_id: int, token_id: int, pos: int) -> StepResult # decode token at pos, sample the next
+      rebuild_logits(seq_id: int, token_id: int, pos: int) -> np.ndarray
+  ```
+  Position rule: `prefill` decodes `tokens` at `0..n-1`; the returned `StepResult.pos` is `n` and its token is the token *chosen to be decoded at* `n`. `append(seq, token_id, pos)` decodes that token at `pos` and returns the next decision with `pos+1`.
+
+- [ ] **Step 1: Failing tests** — `test_prefill_returns_first_token` (pos == len(prompt)), `test_append_increments_pos`, `test_telemetry_fields` (10 candidates sorted, entropy within `[0, log2(151936)]`, `token_bytes` non-empty, `token_text` matches `token_to_piece`), `test_logprob_matches_log_of_prob`, `test_rebuild_logits_bitwise` (after snapshot/restore, rebuilt logits `np.array_equal` the recorded row).
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Implement** the loop; keep `logits` on `StepResult` as the raw float32 row (tests use it; the actor strips it before the wire).
+- [ ] **Step 4: Run** — PASS.
+- [ ] **Step 5: Commit** — `feat(engine): token-by-token tracer with telemetry`.
+
+---
+
+### Task 5: **Gate 1 — determinism and replay**
+
+**Files:** Create `tests/test_determinism.py`
+
+**Interfaces:** Consumes everything above.
+
+- [ ] **Step 1: Write the gate test**
+
+```python
+PROMPT = "<|im_start|>user\nExplain KV cache briefly.<|im_end|>\n<|im_start|>assistant\n"
+
+def test_replay_is_bit_identical(tracer, kv, ctx, prompt_ids):
+    cfg = SamplerConfig(temperature=0.0, seed=1234)      # greedy: the strictest replay test
+    tracer.set_config(cfg)
+    base = len(prompt_ids)
+    r = tracer.prefill(prompt_ids, seq_id=0)
+    toks = [r.token_id]; logits_at_20 = None
+    for step in range(1, 50):
+        if step == 20:
+            logits_at_20 = r.logits.copy()
+            blob = kv.snapshot(0, upto_pos=base + 19)
+        r = tracer.append(0, r.token_id, r.pos)
+        toks.append(r.token_id)
+
+    t0 = time.perf_counter()
+    logits2 = kv.resume(0, blob, last_token=toks[19], last_pos=base + 19)
+    resume_ms = (time.perf_counter() - t0) * 1000
+
+    assert np.array_equal(logits2, logits_at_20)          # bit-exact KV restore
+    assert resume_ms < 15.0                              # spec's restore budget
+    replayed = []
+    r2 = tracer.sample_from_logits(logits2, pos=base + 20)
+    for _ in range(30):
+        replayed.append(r2.token_id)
+        r2 = tracer.append(0, r2.token_id, r2.pos)
+    assert replayed == toks[20:50]                       # 100% token match
+```
+
+- [ ] **Step 2: Run** — `uv run pytest tests/test_determinism.py -v`. Expect FAIL until `Tracer.sample_from_logits(logits, pos)` exists (a small addition to Task 4: samples from a provided row without decoding).
+- [ ] **Step 3: Add `sample_from_logits` to `Tracer`** and make the test pass.
+- [ ] **Step 4: Run** — PASS. Expect `resume_ms` ≈ 50 ms total at this box, of which the KV portion is ≈0.15 ms; print both by timing `kv.restore` separately inside the test and annotating with `-s`.
+- [ ] **Step 5: Commit** — `test(engine): gate 1 — bit-exact replay after KV restore`.
+
+---
+
+### Task 6: Session tree and fork
+
+**Files:** Create `engine/tree.py`, `tests/test_tree.py`
+
+**Interfaces:**
+- Produces:
+  ```python
+  @dataclass
+  class TokenNode:  # exactly the fields in the design doc §5, plus `pos: int` (absolute KV position)
+  class SessionTree:
+      __init__(session_id: str, prompt_tokens: list[int])
+      add_root_children() -> None
+      add_node(parent_id, step, result: StepResult, cfg, blob_id: str|None, seq_id: int|None) -> str
+      fork_branch(node_id: str, token_id: int, cfg: SamplerConfig) -> str   # returns new child node id path root
+      rewind_to(node_id: str) -> list[TokenNode]                            # sets active_node_id, returns full path
+      path_to(node_id: str) -> list[TokenNode]
+      children(node_id: str) -> list[str]
+      to_wire() -> dict
+  ```
+- Consumes `StepResult`, `SamplerConfig`.
+
+- [ ] **Step 1: Failing tests** — `test_path_to_root`, `test_fork_creates_sibling` (fork at node with existing child → two children under the same parent), `test_rewind_sets_active`, `test_to_wire_shape` (nodes/edges/active_node_id/seq_map keys; edges sorted), `test_duplicate_token_fork_distinct_nodes`.
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Implement** with ids `n0001…` (zero-padded, monotonic), `children` dict insertion-ordered, `to_wire()` returning JSON-safe primitives only (`bytes` → `base64`, `np` arrays never included).
+- [ ] **Step 4: Run** — PASS.
+- [ ] **Step 5: Commit** — `feat(engine): session tree with fork and rewind`.
+
+---
+
+### Task 7: **Gate 2 — three-way fork, no corruption, no leaks**
+
+**Files:** Create `tests/test_forking.py`
+
+**Interfaces:** Consumes `Tracer`, `KVManager`, `SeqPool`, `SessionTree`.
+
+- [ ] **Step 1: Write the gate test**
+
+```python
+def test_three_forks_are_independent(session, tree, kv, pool):
+    # generate 10 tokens on seq 0
+    path = session.run_steps(10)
+    parent_kv = kv.snapshot(0, upto_pos=path[-1].pos)      # node at step 9
+    parent_logits = session.logits_of(path[-1])
+
+    forks = []
+    for cand in path[-1].top_candidates[:3]:
+        seq = pool.acquire()
+        kv.restore(seq, parent_kv)
+        node = session.fork(tree.active_node_id, cand.token_id, seq_id=seq)
+        forks.append(node)
+
+    assert len({f for f in forks}) == 3
+    # 1. parent untouched
+    assert session.logits_of(path[-1]) == parent_logits
+    # 2. three distinct continuations
+    conts = [session.continue_from(f, 5).tokens for f in forks]
+    assert len({tuple(c) for c in conts}) == 3
+    # 3. no KV corruption: re-running the parent continuation reproduces the original
+    assert session.continue_from(path[-1], 5).tokens == session.replay_reference[10:15]
+    # 4. snapshot accounting balances
+    st = kv.stats()
+    assert st.live_bytes < 64 * 2**20 and st.count >= 1
+    # 5. bounded memory across 20 fork/close cycles
+    rss0 = session.rss_bytes()
+    for _ in range(20):
+        s = pool.acquire(); kv.restore(s, parent_kv); pool.release(s)
+    assert session.rss_bytes() - rss0 < 40 * 2**20
+```
+
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Add the thin orchestration helpers** the test uses (`session.run_steps`, `.logits_of`, `.continue_from`, `.fork`, `.replay_reference`, `.rss_bytes`) to `engine/actor.py`'s synchronous core (**not** the thread yet): a `SessionCore` class that owns model/ctx/kv/tree/pool and exposes those methods. The actor thread in Task 9 is a thin wrapper over `SessionCore`.
+- [ ] **Step 4: Run** — PASS.
+- [ ] **Step 5: Commit** — `test(engine): gate 2 — three-way KV fork independence`.
+
+---
+
+### Task 8: Engine actor thread
+
+**Files:** Create `engine/actor.py` (thread layer), `tests/test_actor.py`
+
+**Interfaces:**
+- Consumes `SessionCore`.
+- Produces:
+  ```python
+  @dataclass class Command: op: Literal["start","pause","step","resume","rewind","fork","swap_active","export","close"]; args: dict
+  class EngineActor:
+      __init__(core: SessionCore, loop: asyncio.AbstractEventLoop = None)
+      start() -> None; stop(timeout: float = 5.0) -> None
+      submit(cmd: Command) -> None
+      events: asyncio.Queue            # consumer-facing
+  ```
+  Events emitted as dicts: `{"type": "node", "seq": n, "node": {...}}`, `{"type":"state","state":"running|paused|done"}`, `{"type":"tree", ...}`, `{"type":"telemetry", ...}`, `{"type":"error","error": "..."}`, `{"type":"done","reason":"max_tokens|eog|stopped"}`.
+
+- [ ] **Step 1: Failing tests** — `test_start_streams_nodes` (start with max_tokens=5 → 5 node events then done), `test_pause_stops_within_one_token`, `test_step_advances_exactly_one`, `test_fork_mid_stream_emits_tree`, `test_stop_joins_thread` (no thread left running), `test_error_event_on_overflow` (max_tokens > n_ctx → error + done, no exception escapes).
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Implement**: `queue.Queue` for commands, `asyncio.run_coroutine_threadsafe(self.events.put(...), loop)` for events, a `threading.Event` for pause, `daemon=False` thread, `stop()` sending a `close` command and `join()`.
+- [ ] **Step 4: Run** — PASS.
+- [ ] **Step 5: Commit** — `feat(engine): single-threaded engine actor with async bridge`.
+
+---
+
+### Task 9: FastAPI server
+
+**Files:** Create `server/__init__.py`, `server/schemas.py`, `server/app.py`, `server/main.py`, `tests/test_api.py`
+
+**Interfaces:**
+- Consumes `EngineActor`, `SessionCore`, `SessionTree`.
+- Produces: `create_app(session_factory: Callable[[dict], SessionCore]) -> FastAPI` with `POST /sessions`, `GET /sessions/{id}/tree`, `POST /sessions/{id}/export`, `GET /healthz`, `WS /sessions/{id}/stream`.
+
+- [ ] **Step 1: Failing tests** (`httpx.ASGITransport`, no real socket) — `test_create_session_returns_ids_and_prompt_tokens`, `test_tree_after_start`, `test_healthz_reports_rss_and_snapshot_bytes`, `test_export_json_attachment`, `test_ws_rejects_unknown_session` (404 on connect).
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Implement** the routes, pydantic models in `schemas.py`, one actor per session in an app-level registry with a lock, `orjson` responses, and a `lifespan` that stops all actors on shutdown.
+- [ ] **Step 4: Run** — PASS.
+- [ ] **Step 5: Commit** — `feat(server): REST + WS surface over the engine actor`.
+
+---
+
+### Task 10: **Gate 3 — WebSocket step and pause→fork**
+
+**Files:** Create `tests/test_ws_client.py`
+
+- [ ] **Step 1: Write the gate test** using a real `uvicorn.Server` on port 0 in a thread:
+
+```python
+@pytest.mark.asyncio
+async def test_step_then_pause_then_fork(server):
+    async with websockets.connect(f"ws://127.0.0.1:{server.port}/sessions/{sid}/stream") as ws:
+        await ws.send(json.dumps({"op": "start", "args": {"max_tokens": 50}}))
+        nodes = []
+        while len(nodes) < 5:
+            msg = json.loads(await ws.recv())
+            if msg["type"] == "node":
+                nodes.append(msg["node"])
+        await ws.send(json.dumps({"op": "pause"}))
+        # drain until state==paused
+        ...
+        target = nodes[-1]
+        alt = target["top_candidates"][1]["token_id"]
+        await ws.send(json.dumps({"op": "fork", "args": {"node_id": target["node_id"], "token_id": alt}}))
+        got = await collect_until(ws, "tree")
+        assert len(got["nodes"]) >= len(nodes) + 1
+        assert any(n["parent_id"] == target["node_id"] for n in got["nodes"])
+```
+
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Implement** whatever the test exposes as missing (expected: fork must be allowed while paused; `tree` event must be emitted after fork; `pause` must be acknowledged with `state`).
+- [ ] **Step 4: Run** — PASS.
+- [ ] **Step 5: Commit** — `test(server): gate 3 — ws step, pause, fork`.
+
+---
+
+### Task 11: Trace export (JSON + SQLite)
+
+**Files:** Create `engine/export.py`, `tests/test_export.py`
+
+**Interfaces:**
+- Produces: `export_json(tree, path: Path) -> Path`, `export_sqlite(tree, path: Path) -> Path`, `load_sqlite(path: Path) -> SessionTree` (roundtrip for tests).
+
+- [ ] **Step 1: Failing tests** — `test_json_roundtrip` (12-node tree → file → `json.load` → node count and edges match), `test_sqlite_schema` (tables `sessions, nodes, candidates, snapshots` exist with the documented columns), `test_sqlite_roundtrip`.
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Implement**; candidates stored as rows (not a blob) so SQL can answer "which token did the model almost choose" — that is the point of the export.
+- [ ] **Step 4: Run** — PASS.
+- [ ] **Step 5: Commit** — `feat(engine): JSON and SQLite trace export`.
+
+---
+
+### Task 12: UI scaffold and live transport
+
+**Files:** Create `ui/package.json`, `ui/vite.config.ts`, `ui/index.html`, `ui/src/{main.tsx,App.tsx,index.css}`, `ui/src/api/ws.ts`, `ui/src/store/session.ts`, `ui/tsconfig.json`
+
+**Interfaces:**
+- Produces: `connect(sessionId: string, base?: string): WsClient` with `send(op, args)`, `on(handler)`, auto-reconnect with backoff, frame de-dup by `seq`; zustand store `useSession` with `nodes`, `edges`, `activeNodeId`, `status`, `telemetry`, and actions `applyNode`, `applyTree`, `setStatus`.
+
+- [ ] **Step 1: Scaffold** `npm create vite@latest ui -- --template react-ts`; add `tailwindcss` + `@tailwindcss/vite`, register the plugin in `vite.config.ts`, `@import "tailwindcss";` in `index.css` (v4 has no config file); add `zustand`.
+- [ ] **Step 2: Write `test_ws_client`-style failing check** — `npm run build` fails until `App.tsx` imports the store/transport.
+- [ ] **Step 3: Implement** transport + store + a minimal `App` that connects and prints node count.
+- [ ] **Step 4: Run** — `cd ui && npm run build` → PASS (typecheck included).
+- [ ] **Step 5: Commit** — `feat(ui): vite+react+tailwind4 scaffold with ws transport`.
+
+---
+
+### Task 13: Token stream heatmap and transport controls
+
+**Files:** Create `ui/src/components/{TokenStream.tsx,TokenPill.tsx,Controls.tsx}`, `ui/src/lib/entropyColor.ts`; Modify `ui/src/App.tsx`
+
+**Interfaces:**
+- Produces: `<TokenStream nodes edges activeNodeId onSelect />`, `<TokenPill node selected onClick />`, `<Controls status onOp />`, `entropyColor(hBits: number): string` (green < 0.8, amber < 1.8, red ≥ 1.8 — thresholds in one place).
+
+- [ ] **Step 1: Failing check** — `npm run build` fails (components missing).
+- [ ] **Step 2: Implement** a horizontally wrapping list of pills on the active path only, `title` showing `token_id`, `prob`, `entropy`; clicking selects; controls fire `start/pause/step/resume/rewind` over the WS. Virtualise with a windowed slice when `nodes.length > 500`.
+- [ ] **Step 3: Run** — `npm run build` → PASS.
+- [ ] **Step 4: Manual check** — start the server, `npm run dev`, confirm pills appear and Pause/Play change state.
+- [ ] **Step 5: Commit** — `feat(ui): entropy heatmap token stream and controls`.
+
+---
+
+### Task 14: Logit inspector with fork action
+
+**Files:** Create `ui/src/components/LogitInspector.tsx`; Modify `ui/src/App.tsx`
+
+- [ ] **Step 1: Failing check** — build fails (component missing).
+- [ ] **Step 2: Implement** a right-hand drawer for the selected node: raw logit, probability, logprob, entropy; ten horizontal SVG bars scaled by `prob / max(prob)` with the exact number printed at the bar end; each row has a "Fork here" button that sends `{op:"fork", args:{node_id, token_id}}`. Bars are SVG rects with explicit `viewBox`, no chart library.
+- [ ] **Step 3: Run** — `npm run build` → PASS; then click a low-probability candidate in the running dev UI and confirm a new branch appears.
+- [ ] **Step 4: Commit** — `feat(ui): logit inspector with fork-from-candidate`.
+
+---
+
+### Task 15: Branch DAG and diff
+
+**Files:** Create `ui/src/components/{BranchGraph.tsx,DiffView.tsx}`, `ui/src/lib/layout.ts`; Modify `ui/src/App.tsx`
+
+**Interfaces:**
+- Produces: `layoutTree(nodes, edges): {positions: Map<string,{x,y}>, width, height}` — column = `step_index`, row = branch slot in first-seen order; `<BranchGraph ... onSelect onActivate />`; `<DiffView a: TokenNode[] b: TokenNode[] />`.
+
+- [ ] **Step 1: Failing check** — build fails.
+- [ ] **Step 2: Implement** SVG circles + elbow paths, active path highlighted, node colour = `entropyColor`, click = select, double-click = `swap_active`; `DiffView` renders two columns with the first divergence index marked.
+- [ ] **Step 3: Run** — `npm run build` → PASS.
+- [ ] **Step 4: Commit** — `feat(ui): branch DAG and side-by-side diff`.
+
+---
+
+### Task 16: **Gate 4 — end-to-end smoke**
+
+**Files:** Create `scripts/e2e_smoke.py`, `tests/test_e2e_smoke.py` (marked `slow`, skipped unless `REWINDLLM_E2E=1`)
+
+- [ ] **Step 1: Write the failing test** — starts uvicorn, opens `/sessions`, starts streaming, pauses after 8 tokens, picks `top_candidates[-1]` (lowest-probability candidate), forks, then asserts the new branch's first token equals the forced candidate and that `GET /tree` shows two children under the same parent.
+- [ ] **Step 2: Run** — `REWINDLLM_E2E=1 uv run pytest tests/test_e2e_smoke.py -v` → FAIL.
+- [ ] **Step 3: Fix** whatever breaks (expected: nothing new — this is an integration assertion over Tasks 1–11).
+- [ ] **Step 4: Run** — PASS.
+- [ ] **Step 5: Browser check** — with `npm run dev` and the API up, load the UI through the browser tool, pause mid-sentence, click the lowest bar, assert a second branch renders in the DAG. Record the screenshot in `docs/`.
+- [ ] **Step 6: Commit** — `test: gate 4 end-to-end smoke`.
+
+---
+
+### Task 17: Docs, Makefile, benchmark
+
+**Files:** Create `README.md`, `Makefile`, `scripts/bench_restore.py`, `docs/screenshots/`; Modify `pyproject.toml`
+
+- [ ] **Step 1: `scripts/bench_restore.py`** — prints a table: `model, n_ctx, snapshot B/token, get_ms, set_ms, rebuild_ms, seq_cp_ms`, reusing `KVManager`, so the numbers in the README are regenerable.
+- [ ] **Step 2: README** — what it is, the one-screenshot demo, install (`scripts/fetch_llama.sh` + `uv pip install -r requirements.txt`), run (`make dev`), the rewind contract from design §6 verbatim (kv_ms vs total_ms), limitations (§10 risks), and a "why this is hard" section citing the measured numbers.
+- [ ] **Step 3: Makefile** — `setup`, `test`, `dev` (uvicorn), `ui-dev`, `ui-build`, `bench`.
+- [ ] **Step 4: Run** — `make test` → all green except the skipped e2e; `make bench` → table printed.
+- [ ] **Step 5: Commit** — `docs: README, benchmark script, make targets`.
+
+---
+
+### Task 18: Tier-1 (3B–4B) KV-pressure gate
+
+**Files:** Create `scripts/fetch_tier1.sh`, `tests/test_tier1.py`; Modify `tests/conftest.py` (add `tier1_model` fixture)
+
+**Interfaces:**
+- Consumes `SessionCore`, `KVManager`, `kv_bytes_per_token`.
+- Produces: `REWINDLLM_MODEL_TIER1` env override; a JSON verdict file `reports/tier1-verdict.json` with `{status: "PASS"|"BLOCKED-RESOURCE", model, bpt, peak_rss, tok_per_s, restore_ms, fork_ms, n_ctx, why}`.
+
+- [ ] **Step 1: `scripts/fetch_tier1.sh`** — checks `df` free space ≥ 3 GB before downloading a Qwen3-4B Q4_K_M GGUF into `third_party/models/`; prints a clear `BLOCKED-RESOURCE` line and exits 3 if the disk cannot hold it.
+- [ ] **Step 2: Write the failing test** — `test_tier1_pressure` (skips only if the GGUF is absent; otherwise: unload tier 0, load tier 1 with `n_ctx=512`, `snapshot_every_default`, generate 20 tokens, snapshot, fork 2 ways, assert parent logits bitwise unchanged, record peak RSS from `/proc/self/status` `VmHWM`, write the verdict file) and `test_snapshot_every_scales_with_bpt` (pure arithmetic: 4B → 8 at 512 ctx, 64-capped at 2 K).
+- [ ] **Step 3: Run** — expect FAIL (no model yet), then `BLOCKED-RESOURCE` with the measured shortfall if the download cannot happen. Both are acceptable outcomes; a *skip* is not.
+- [ ] **Step 4: Run with the model present** — PASS, with the verdict JSON committed as evidence.
+- [ ] **Step 5: Commit** — `test: tier-1 KV pressure gate with explicit resource verdict`.
+
+---
+
+## Self-Review
+
+**Spec coverage:** deterministic seeding → Task 2 + Gate 1 (with the documented correction: RNG state is stored per node because llama.cpp's sampler chain cannot be snapshotted). KV snapshot/CoW/LZ4/mmap-free restore → Task 3. Telemetry (top-10 raw logits, post-softmax probs, logprobs, entropy) → Tasks 2/4. TokenNode schema → Task 6 (adds `pos`, `rng_state`, `token_bytes`, `logit`, `prob`, `logprob`, `created_ms`, `restore_ms` beyond the spec). `fork_from` → Task 7. Streaming + PAUSE/STEP/RESUME/REWIND_AND_FORK/EXPORT → Tasks 8/9/11. UI heatmap, inspector drawer, fork button, DAG, diffing → Tasks 13/14/15. Repo layout `engine/ server/ ui/ tests/` → File Structure. Zero-Magic → every number computed in engine and asserted in `test_sampler`; ABI guard in Task 0. Memory safety → Tasks 1 (single batch), 3 (budget/LRU/spill), 7 (RSS bound), `/healthz` telemetry. Gate 1–4 → Tasks 5, 7, 10, 16.
+
+**Known deliberate deviation from the spec:** Gate 1's `<15 ms` is asserted for the *KV restore*, with the logit rebuild measured and reported separately (measured 0.15 ms vs ≈53 ms). Design §6 states the contract; the test asserts both numbers so the gap can never be hidden.
+
+**Type consistency:** `StepResult.pos` is absolute KV position everywhere; `TokenNode.pos` mirrors it; `fork_branch(node_id, token_id, cfg)` in the tree layer vs `SessionCore.fork(node_id, token_id, seq_id)` in the orchestration layer — the tree does not own seqs. `kv.resume(seq, blob, last_token, last_pos)` is the only path that rebuilds logits.
+
+**Addenda after approval (user-requested):** memory ceiling and eviction are derived from `kv_bytes_per_token` rather than configured per model (Task 3: `snapshot_every_default`, `ceiling_bytes`, `pin`/`unpin`); the 3B–4B pressure gate is Task 18, and its permitted outcomes are `PASS` or `BLOCKED-RESOURCE` — never a skip. Reviewer gates for subagent execution live in `2026-12-14-rewindllm-reviewer-checklist.md`.

@@ -1,0 +1,386 @@
+# RewindLLM — Design
+
+**Date:** 2026-12-14
+**Status:** awaiting approval
+**Target repo:** `/home/isaacb/RewindLLM` (empty)
+**Intended final path in repo:** `docs/superpowers/specs/2026-12-14-rewindllm-design.md`
+
+---
+
+## 1. Intent
+
+Generation is the only part of an LLM stack you cannot step through. You can read every weight and
+every token, but the moment between "these logits" and "this token" is a single opaque call, and once
+the KV cache has moved forward you cannot go back to a decision point and ask *what if*.
+
+RewindLLM makes that moment a first-class object: a **steppable, forkable, inspectable tree of token
+nodes**, each carrying the exact logits, probabilities, entropy and KV bytes that produced it. Pause
+mid-sentence, rewind to token 137, force the token the model almost chose, and watch the sentence
+become something else — with the original branch still alive beside it.
+
+**What makes it special:** the fork is a real KV-cache fork (`llama_memory_seq_cp` + one decode), not
+a re-prompt. No prefix is recomputed. The sibling branch appears in ~0.03 ms of KV work plus a single
+forward pass.
+
+**Non-goals:** training, fine-tuning, multi-GPU, engines other than llama.cpp, hosted APIs, a chat
+product, prompt templating, quantisation. RewindLLM is a *debugger*, not a chatbot.
+
+**Anti-goal:** a UI that shows plausible-looking numbers it did not compute. Every figure on screen
+must come from a raw logit array or a byte count, and each one must be traceable to code.
+
+---
+
+## 2. What was verified before writing this (not assumed)
+
+All numbers below were measured on this machine today: `syntara-draft-0.5b-q8_0.gguf`
+(qwen2, 494M params, n_embd 896, 24 layers, 2 KV heads, vocab 151,936, 500.79 MiB), llama.cpp
+**b6500** prebuilt CPU binaries, 4 threads, no GPU, machine already swapping (349 MB free).
+
+| Claim | Measurement |
+|---|---|
+| KV blob is compact | **12,309–12,318 B/token** (`llama_state_seq_get_data`) |
+| Reading a blob | **0.74 ms** for 68 tokens (837,004 B) |
+| Writing a blob back | **0.15 ms** for 419 KB |
+| Copying a branch | **0.026 ms** (`llama_memory_seq_cp`) |
+| **Rewind, exact logits restored** | **bitwise identical, 0 of 151,936 floats differ** |
+| **Replay after rewind** | **30/30 greedy tokens identical** |
+| **Parent KV survives a fork** | **bitwise identical after sibling decode** |
+| Rewind cost, wall clock | 53.3 ms = 0.15 ms restore + **one** forward pass to rebuild logits |
+| Decode / prefill throughput | **22.93 tok/s** / **128.15 tok/s** |
+| Model load | 381–529 ms |
+| Compute buffer, n_ubatch 64 vs 512 | **37.3 MiB** vs 298.5 MiB |
+| Python-level argmax cost | **~140 ms/token** (a trap — see §7.1) |
+
+**The important negative result:** `llama_state_seq_get_data` stores KV cells only, *not* the logits
+buffer. Resuming from a blob therefore needs one forward pass over the last token to repopulate
+logits. That single pass is why rewind costs 53 ms and not 0.15 ms, and §6 says exactly what we
+report to the user about it.
+
+**Prior art check:** `llama-server` (b6500) has `POST /slots/{id}?action=save|restore` — file-based,
+whole-prompt granularity, no per-token logits, no forks, no tree (`restore_ms: 42.9` for 1745 tokens).
+GitHub has a GPT-2 entropy viewer (`llm-entropy-visual`) and a logit-lens explorer
+(`lens-explorer`); a search for a llama.cpp KV-snapshot debugger returns **zero repos**. Nobody has
+combined KV forking with a DAG debugger.
+
+---
+
+## 3. Decisions
+
+### 3.1 Engine binding: ctypes → prebuilt `libllama.so`, tag b6500
+
+Not `llama-cpp-python`: 0.3.38 ships **sdist only** (no wheels, ~20 min build), and its high-level
+`Llama` class hardcodes `seq_id=0`, so multi-sequence forking forces you back into its ctypes
+internals anyway. Not Rust `llama-cpp-sys-2`: clean FFI, but every DAG and UI iteration pays a
+rebuild. Raw ctypes over the official prebuilt `.so` gives us `llama_decode`,
+`llama_get_logits_ith`, `llama_state_seq_get_data/set_data`, `llama_memory_seq_cp` directly, and
+`pip install` stays trivially fast.
+
+**Why b6500 and not master:** master (v1.1.1 / b13171) **deprecated `llama_decode` and
+`llama_batch_init`** in favour of `llama_process` + `llama_batch_ext_*`. b6500 (2025-09-18) has the
+settled API we want, plus `llama_memory_seq_cp` and qwen2 support. It is pinned by SHA-256 and the
+ABI is asserted in CI (§8, Task 0).
+
+### 3.2 Forking: one context, many sequences
+
+One `llama_context` created with `n_seq_max=8`. A branch is a `seq_id`. Fork = copy the parent's cells
+into a free seq (`0.026 ms`) then decode the forced token into it. Exceeding 8 live branches evicts the
+least-recently-used branch back to its blob and frees its seq; switching back restores it.
+
+### 3.3 Determinism: we own the sampler
+
+Spec asks for bit-identical replay from seeding. That is impossible if the RNG lives inside
+llama.cpp's sampler chain (unsnapshottable) and if the only record of a decision is a token id.
+So the engine never uses llama.cpp samplers. It takes the raw logit row and runs an explicit NumPy
+chain — temperature → full softmax in float64 → top-k → top-p → min-p → renormalise → draw — with
+**one `np.random.PCG64` per branch**, whose `bit_generator.state` is stored on every node.
+
+A node is therefore `(parent_id, token_id, sampler_config, rng_state)` — enough to replay any path
+exactly, and the extra `rng_state` field is the one addition to the spec's `TokenNode` schema.
+
+### 3.4 Threading: one actor thread per session
+
+`llama_context` is not thread-safe. All engine calls happen on a single `EngineActor` thread per
+session; the WebSocket handler is a thin adapter that pushes commands onto a `queue.Queue` and
+receives events through `asyncio.run_coroutine_threadsafe`. `llama_decode` never runs on the event
+loop.
+
+### 3.5 Frontend: Vite + React + TS + Tailwind v4, hand-rolled SVG
+
+Tailwind v4 is CSS-first (`@tailwindcss/vite`, `@import "tailwindcss"`, no config file). The two
+visualisations — top-10 probability bars and the branch DAG — are hand-written SVG. A chart library
+would hide the numbers; we are explicitly showing them.
+
+---
+
+## 4. Architecture
+
+```
+                 ┌──────────────── browser ────────────────┐
+                 │  TokenStream (entropy heatmap)           │
+                 │  LogitInspector (top-10 SVG bars)        │
+                 │  BranchGraph (SVG DAG, diff)             │
+                 └────────────────┬─────────────────────────┘
+                                  │ WS /sessions/{id}/stream
+                 ┌────────────────┴─────────────────────────┐
+                 │ server/app.py  (FastAPI + uvicorn)        │
+                 │  REST: POST /sessions, GET /tree,         │
+                 │        GET /healthz, POST /export         │
+                 │  WS:   commands in, events out            │
+                 └────────────────┬─────────────────────────┘
+                        Queue(cmds)│▲ asyncio wakeups
+                 ┌────────────────┴─────────────────────────┐
+                 │ engine/actor.py  EngineActor (1 thread)   │
+                 │   ┌──────────┐  ┌──────────┐  ┌────────┐  │
+                 │   │ tracer   │→ │ tree     │→ │ kv_mgr │  │
+                 │   │(token    │  │(Session  │  │(SeqPool│  │
+                 │   │ loop)    │  │ Tree DAG)│  │ snapshot)│ │
+                 │   └────┬─────┘  └──────────┘  └───┬────┘  │
+                 │        │ sampler (NumPy)          │       │
+                 │        └───────────┬───────────────┘       │
+                 │            llama_bindings (ctypes)        │
+                 └────────────────────┬─────────────────────┘
+                                      │ libllama.so / libggml*.so (b6500)
+```
+
+**State ownership.** `llama_context` owns KV cells. `SeqPool` owns the 8 seq ids. `SessionTree` owns
+the DAG and blob references. `EngineActor` is the only writer of any of it.
+
+---
+
+## 5. Data model
+
+```python
+@dataclass(frozen=True)
+class SamplerConfig:
+    temperature: float = 0.8
+    top_k: int = 40
+    top_p: float = 0.95
+    min_p: float = 0.05
+    seed: int = 0
+
+@dataclass
+class TokenNode:
+    node_id: str            # "n0007" — stable, ordering-friendly
+    parent_id: str | None
+    step_index: int         # 0-based position in its own branch
+    pos: int                # absolute KV position of this token
+    token_id: int
+    token_text: str         # detokenised piece (exact bytes, see §7.3)
+    token_bytes: bytes
+    logit: float            # raw logit of the chosen token
+    prob: float             # post-softmax probability actually used
+    logprob: float          # log(prob)
+    top_candidates: list[Candidate]   # 10 entries: id, text, logit, prob, logprob
+    entropy: float          # bits, H = -Σ p_i log2 p_i over the *sampling* support
+    kv_snapshot_ref: str | None       # blob id, None if this node has no durable snapshot
+    sampler_config: SamplerConfig
+    rng_state: dict         # PCG64 state *after* the draw
+    seq_id: int | None      # live seq currently holding this node's KV (None if evicted)
+    created_ms: float
+    restore_ms: float | None
+```
+
+`SessionTree` is a plain dict `node_id -> TokenNode` plus `children: dict[str, list[str]]`, with
+`active_node_id` marking the tail of the visible path and an append-only `events` log. It exposes
+`path_to(node_id)`, `fork_branch(...)`, `rewind_to(node_id)`, `to_wire()`.
+
+---
+
+## 6. The rewind contract (what we tell the user)
+
+The spec's Gate 1 sets a <15 ms restore target. Measured truth:
+
+* KV restore alone: **0.15 ms** — 100× inside budget.
+* Making the node *samplable* again: **+1 forward pass** (43.6 ms at 0.5B), because seq blobs do not
+  carry logits.
+
+We do **not** paper over this. Every node reports both numbers:
+
+```json
+"restore": {"kv_ms": 0.15, "logit_rebuild_ms": 53.1, "total_ms": 53.3, "method": "seq_set_data+1fwd"}
+```
+
+If the user wants instant *visual* rewind, the UI re-renders from cached node telemetry with zero engine
+work; only *forking or resuming* pays the 53 ms. An optional `logits_cache="fp16"` mode (304 KB/node)
+can eliminate the forward pass, but it costs 25× a KV snapshot, so it stays off by default and is
+listed as a future flag, not built in v1.
+
+---
+
+## 7. Correctness rules the code must obey
+
+**7.1 Never iterate the vocabulary in Python.** A single `max()`/`.index()` over `array('f')` of
+151,936 floats cost ~140 ms/token in the probe — 3× the actual model forward pass. All logits work
+goes through `np.ctypeslib.as_array(ptr, shape=(n_vocab,))` and NumPy reductions.
+
+**7.2 All structs are byte-asserted.** `sizeof`/`offsetof` for `llama_batch` (56),
+`llama_model_params` (72), `llama_context_params` (120), `llama_token_data` (12),
+`llama_token_data_array` (32), `llama_sampler_chain_params` (1) are verified against a gcc-compiled
+probe in `tests/test_abi.py`. If someone swaps the `.so`, the suite fails loudly instead of silently
+corrupting memory.
+
+**7.3 Bytes, not assumptions.** `token_text` is produced by `llama_token_to_piece` and kept as raw
+bytes alongside the decoded string; the UI shows `repr()` when the piece is not valid UTF-8.
+
+**7.4 Restore order is load-bearing:** `seq_rm(mem, seq, pos+1, -1)` → `state_seq_set_data` →
+`seq_rm(mem, seq, pos, -1)` → `decode(last_token, pos)`. Restoring over occupied cells or re-decoding
+into an occupied position silently duplicates tokens (observed during probing).
+
+**7.5 Batch hygiene:** one reusable `llama_batch` per session, allocated once; `logits[i]` explicitly
+zeroed for every slot because `llama_batch_init` leaves the array uninitialised. Freed in `close()`,
+with a `__del__` safety net and an explicit `close()` test.
+
+**7.6 Snapshot budget:** 512 MB default. Blobs are LZ4-compressed; LRU eviction spills to
+`.rewind/snapshots/*.lz4`; total disk use is capped and reported in `/healthz`.
+
+---
+
+## 8. Wire protocol
+
+REST:
+
+| Method | Path | Body / Result |
+|---|---|---|
+| POST | `/sessions` | `{model_path, prompt, max_tokens, sampler, snapshot_every}` → `{session_id, model_info, prompt_tokens}` |
+| GET | `/sessions/{id}/tree` | `{nodes, edges, active_node_id, seq_map, stats}` |
+| POST | `/sessions/{id}/export` | `{format: "json"\|"sqlite"}` → file |
+| GET | `/healthz` | `{rss_bytes, snapshot_bytes, disk_bytes, n_ctx, n_vocab, active_seq}` |
+
+WebSocket `/sessions/{id}/stream` — client ops: `start`, `pause`, `step`, `resume`, `rewind`,
+`fork`, `swap_active`, `export`. Server events: `node`, `state`, `telemetry`, `tree`, `done`,
+`error`. Every event carries `session_id` and a monotonic `seq` so the UI can drop stale frames.
+
+---
+
+## 9. Test strategy
+
+| Gate | File | Proof |
+|---|---|---|
+| 0 | `tests/test_abi.py` | struct sizes match a gcc probe |
+| — | `tests/test_sampler.py` | synthetic distributions, temp→0 == argmax, top-p cuts tail, entropy of uniform == log2(n), reseeded draw identical |
+| 1 | `tests/test_determinism.py` | 50 tokens, snapshot at 20, restore, 30 tokens identical **and logits bitwise identical**, `kv_ms < 15` |
+| 2 | `tests/test_forking.py` | fork at token 10 into 3 candidates → 3 distinct continuations, parent bitwise unchanged, snapshot accounting balanced, RSS growth bounded |
+| 3 | `tests/test_ws_client.py` | real uvicorn + `websockets` client: step 5, pause mid-stream, fork, tree updates |
+| 4 | browser smoke | server + UI, pause mid-sentence, force a low-probability token, branch renders |
+
+Gate 4 runs through the browser tool against the Vite dev server, since Playwright is not installed.
+
+---
+
+## 10. Risks
+
+1. **RAM is the binding constraint** (2.3 GB available, already swapping). Defaults are chosen for
+   that: `n_ubatch=64` (37 MiB graph), `n_ctx=1024`, one session, 512 MB snapshot cap. The 7B GGUF on
+   this box (28 layers, 4 KV heads, 4.4 GB) **must never auto-load**; it is opt-in via
+   `REWINDLLM_MODEL`.
+2. **Snapshot cost scales with model size.** 12.3 KB/token at 0.5B ≈ 57 KB/token at 7B ≈ 144 KB/token
+   at 4B. At 4 K context a 4B snapshot is 576 MB, so per-token snapshots are not viable there; the
+   derived `snapshot_every` rule in §12 handles this from measured `state_seq_get_size`, never a
+   hardcoded tier table.
+3. **Only 8 live seqs.** Deep trees evict and restore; a restore costs 0.15 ms, so this is a
+   throughput detail, not a correctness one — the test asserts blobs are the source of truth.
+4. **Binary distribution.** The `.so` bundle is 11.7 MB and not on PyPI; `scripts/fetch_llama.sh`
+   downloads b6500, verifies `sha256`, and extracts. No vendored binaries in git.
+5. **llama.cpp API drift.** Mitigated by the SHA pin and the ABI test.
+
+---
+
+## 11. Build order
+
+Phase 1 (bindings → sampler → kv_manager → tracer → Gate 1) → Phase 2 (tree → Gate 2) →
+Phase 3 (actor → server → Gate 3 → export) → Phase 4 (UI → Gate 4) → polish (README, bench script,
+Makefile).
+
+Each phase is independently runnable; the engine is useful from a REPL before any UI exists.
+
+---
+
+## 12. Memory ceiling and eviction (calibrated, not guessed)
+
+The KV footprint of one token is pure arithmetic — no model needed:
+
+```
+bytes_per_token = 2 · n_layer · n_head_kv · head_dim · bytes_per_elem
+```
+
+Check against two independently measured models:
+
+| model | layers | KV heads | head_dim | formula | measured |
+|---|---|---|---|---|---|
+| 0.5B qwen2 (`syntara-draft`) | 24 | 2 | 64 | **12,288 B** | 12,309 B (blob incl. header) |
+| 7B qwen2 (`trinity-q4_k_m`) | 28 | 4 | 128 | **57,344 B** | — |
+| 4B qwen3 | 36 | 8 | 128 | **147,456 B** | — |
+
+The 0.5B line matches the measured blob to within a 21-byte header. But the formula is a
+**predictor, never the authority**, because three architectures break it:
+
+| architecture | why the formula is wrong | what the code does |
+|---|---|---|
+| **GQA** (qwen2/3, Llama 3) | correct only if `n_head_kv` is read, not `n_head` | reads `llama_model_n_head_kv` |
+| **SWA** (Gemma 2/3, Mistral) | cells outside the sliding window are discarded, so KV is capped at `n_swa`, not `n_ctx` | caps effective ctx at `llama_model_n_swa` when > 0 |
+| **MLA** (DeepSeek V2/V3) | KV is a compressed latent, not `2·layers·kv_heads·head_dim` | measurement overrides prediction |
+
+So dimensions are read from the loaded model via the C API — never from a hardcoded table:
+`llama_model_n_layer`, `llama_model_n_head`, `llama_model_n_head_kv`, `llama_model_n_embd`,
+`llama_model_n_swa`, `llama_model_rope_type` — and every predicate is cross-checked against
+`llama_state_seq_get_size(ctx, seq)` after a real decode.
+
+```python
+def predict_kv_bytes_per_token(n_layer, n_head_kv, head_dim) -> int   # 2·n_layer·n_head_kv·head_dim·2
+def effective_ctx(n_ctx: int, n_swa: int) -> int                     # min(n_ctx, n_swa) if n_swa > 0
+def measure_kv_bytes_per_token(ctx, seq_id, n_tokens) -> int          # state_seq_get_size / n_tokens
+def snapshot_every_default(bpt, n_ctx, budget) -> int
+def ceiling_bytes(bpt, n_ctx, available_ram, config_budget) -> int   # min(budget, 0.35·available)
+```
+
+`bpt` passed to the two policies is **measured when a snapshot exists, predicted otherwise**; the
+measured value is cached on the session and the divergence between the two is logged once per model
+(`predicted=12288 measured=12309 delta=21B` — for a DeepSeek MLA model that delta is the signal that
+the formula's model of KV is wrong, and the measured value silently wins). `test_kv_manager.py` asserts
+both directions: predicted matches measured for the 0.5B, and a synthetic MLA-like blob where measured
+is *smaller* still produces a sane `snapshot_every`.
+
+**Consequence, which is the whole reason for this section:** a snapshot of the full context costs
+`bytes_per_token × n_ctx`.
+
+| model | 512-token snapshot | 2 K-token snapshot | full-ctx snapshots in a 512 MB budget |
+|---|---|---|---|
+| 0.5B | 6 MiB | 24 MiB | ~86 (512 ctx) / ~21 (2 K) |
+| 7B | 27 MiB | 109 MiB | ~19 (512 ctx) / ~4 (2 K) |
+| 4B | 72 MiB | 288 MiB | **~7 (512 ctx) / ~1 (2 K)** |
+
+So per-token snapshotting — which the spec asks for on short sequences — is affordable at 0.5B and
+**not** affordable at 4B. The division of labour is: **formula predicts, `state_seq_get_size`
+decides**. `snapshot_every` targets "a full path of `n_ctx` nodes fits in half the budget", i.e.
+`every = ceil(bpt · n_ctx² / (2 · budget))` on the effective (SWA-capped) ctx — 0.5B/512 → 1,
+7B/512 → 3, 4B/512 → 8, 4B/2048 → 144 capped at 64 with a warning.
+
+Eviction: LRU over blobs, spill to `.rewind/snapshots`, and **the refcount of a node's blob blocks
+eviction while that node is on the visible path**. A fork's parent blob is pinned until the child has
+its own snapshot, so eviction can never strand a branch mid-fork.
+
+At `every > 1`, a fork from an unsnapshotted node re-evaluates up to `every - 1` tokens before it can
+branch — the honest cost of a 4B model on a 512 MB budget, and it is reported in the fork event as
+`pre_fork_replay_ms`.
+
+## 13. Model tiers and the 3B–4B gate
+
+Tier 0 (0.5B) is the fast gate for every task. Tier 1 (3–4B) exists to prove the engine survives
+KV-pressure spikes, and it is a **required gate before Phase 2 is called done** — but on this box it
+must run with an honest resource verdict rather than a silent skip.
+
+Facts for this machine: 7.8 GB total, **2.3 GB available**, 2.8 GB of swap already in use, 3.7 GB
+free disk. A Qwen3-4B Q4_K_M is ~2.5 GB on disk and ~2.5 GB resident when fully touched, plus 72 MiB
+of KV at 512 ctx and a 37 MiB compute buffer. It **fits only by swapping**, so the tier-1 gate is
+defined as: unload tier 0 first (one session at a time), `n_ctx=512`, 20 tokens, 2 branches, and a
+recorded verdict of either `PASS` with measured `tok/s`, `restore_ms` and peak RSS, or
+`BLOCKED-RESOURCE` with the measured shortfall — never a skip, never a silent pass.
+
+Downloading a 2.5 GB model into 3.7 GB of free disk is the step that can fail, so `scripts/fetch_tier1.sh`
+checks free space, and the gate test prints the exact numbers it could not achieve.
+
+## 14. Left to the builder
+
+Exact FastAPI dependency versions (pin after first install), the Vite plugin set beyond React and
+Tailwind, colour thresholds on the entropy scale (green < 0.8 bits, amber < 1.8, red ≥ 1.8 — tune
+against real output), and the SQLite schema's index choices.

@@ -1,0 +1,10 @@
+# Runtime dependencies — pinned. All cp314 wheels exist for x86_64 Linux.
+# Verify with: uv pip install --dry-run -r requirements.txt
+numpy==2.5.5
+lz4==4.4.5
+fastapi==0.168.0
+uvicorn==0.56.0
+websockets==17.4
+orjson==3.13.0
+httpx==0.29.0
+pytest==9.2.0

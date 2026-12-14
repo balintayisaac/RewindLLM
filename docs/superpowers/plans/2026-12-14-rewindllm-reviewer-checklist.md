@@ -85,7 +85,7 @@ evidence you produced yourself*. Quote the command output in your verdict.
 - [ ] `effective_ctx` caps at `n_swa` when it is > 0 (Gemma/SWA) and returns `n_ctx` when 0; a
       measured `bpt` smaller than predicted (MLA-like) overrides the prediction for
       `snapshot_every_default`.
-- [ ] `snapshot_every_default`: 0.5B/512 → 1; 7B/512 → 3; 4B/512 → 8; 4B/2048 → 64 **and** a warning
+- [ ] `snapshot_every_default`: 0.5B/64 → 1; 0.5B/128 → 1; 0.5B/256 → 2; 0.5B/512 → 6; 7B/512 → 28; 4B/512 → 72 → capped 64 **and** a warning; 4B/2048 → capped 64 **and** a "cannot be resident" warning
       is emitted (a silent cap at 64 is a lie about cost).
 - [ ] A pinned blob is never evicted; when the budget cannot be met, `MemoryBudgetError` is raised
       rather than evicting a pinned blob or silently exceeding the budget.

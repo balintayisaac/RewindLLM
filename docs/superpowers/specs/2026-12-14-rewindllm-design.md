@@ -232,9 +232,12 @@ zeroed for every slot because `llama_batch_init` leaves the array uninitialised.
 with a `__del__` safety net and an explicit `close()` test.
 
 **7.6 Snapshot budget:** 512 MB default. Blobs are framed with LZ4 for integrity and streaming framing,
-**not for size**: measured on real fp16 KV, LZ4 buys **1.025×** (394,204 B → 384,769 B for 32 tokens at
-level 1; level 3 gains nothing more). Plan the budget at **raw** size — compression is not a lever here
-and claiming otherwise would be exactly the kind of invented number §7 forbids. LRU eviction spills to
+**not for size**: measured on real ChatML-prompt KV, LZ4 buys **1.0000×** (394,220 B → 394,206 B — frame
+overhead exceeds the 14 B saved; levels 1/3/9 and `lz4.block` were all probed, best 1.0046× at level 9).
+Plan the budget at **raw** size — compression is not a lever here and claiming otherwise would be
+exactly the kind of invented number §7 forbids. An earlier revision of this section claimed 1.025×;
+that figure came from a degenerate probe whose 32 "tokens" were the same id repeated 31 times, which
+made adjacent KV rows near-identical. On varied text the ratio is 1.0000. LRU eviction spills to
 `.rewind/snapshots/*.lz4`; total disk use is capped and reported in `/healthz`.
 
 ---

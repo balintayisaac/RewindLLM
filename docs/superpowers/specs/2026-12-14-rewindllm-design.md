@@ -86,6 +86,19 @@ One `llama_context` created with `n_seq_max=8`. A branch is a `seq_id`. Fork = c
 into a free seq (`0.026 ms`) then decode the forced token into it. Exceeding 8 live branches evicts the
 least-recently-used branch back to its blob and frees its seq; switching back restores it.
 
+**Capacity rule, measured (this is a hard constraint, not a tuning knob).** A sequence can only reach
+`n_ctx / n_seq_max` cells — the cache is partitioned, it is not a shared pool. Probed directly:
+`n_ctx=1024, n_seq_max=4` → seq 0 decodes 256 and the 257th returns `rc=1`; `n_ctx=1024,
+n_seq_max=1` → 1024; `n_ctx=2048, n_seq_max=8` → 256. So the default `Context(n_ctx=1024,
+n_seq_max=8)` gives every branch **128 tokens**, which is a silent trap: Gate 2 forks at token 10 and
+passes, and the branch then dies at 128 with a bare `llama_decode -1`.
+
+Therefore `n_ctx = n_seq_max × max_tokens_per_branch`, and KV memory is `bpt × n_ctx` **whether or not
+the sequences are live** — a context sized for 8 branches pays for 8 branches up front. That is why the
+snapshot path, not `n_seq_max`, is the mechanism for holding many branches: only simultaneously
+*streaming* branches need a live seq. Three live sequences at 512 tokens per branch on the 0.5B gate
+model = `12288 × 1536` = 18.9 MiB of KV; the same 8 branches would need 50.3 MiB.
+
 ### 3.3 Determinism: we own the sampler
 
 Spec asks for bit-identical replay from seeding. That is impossible if the RNG lives inside

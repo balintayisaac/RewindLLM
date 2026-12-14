@@ -19,8 +19,9 @@
 - `sizeof`/`offsetof` of every ctypes struct is asserted by a compiled probe before use.
 - Reuse one `llama_batch` per session; every `logits[i]` explicitly zeroed before decode.
 - Restore order is fixed: `seq_rm(seq, pos+1, -1)` → `set_data` → `seq_rm(seq, pos, -1)` → decode last token.
+- **`n_ctx = n_seq_max × max_tokens_per_branch`, always.** A sequence only reaches `n_ctx / n_seq_max` cells (measured: 1024/4 → 256, 2048/8 → 256, 1024/1 → 1024); the cache is partitioned, not shared. The old defaults `n_ctx=1024, n_seq_max=8` gave each branch 128 tokens and failed with a bare `llama_decode -1`. Use `n_ctx=2048, n_seq_max=3` for a 512-token branch cap on this box.
 - Snapshot budget 512 MB, spill dir `.rewind/snapshots`, LZ4 level 1.
-- `n_ctx=1024`, `n_batch=64`, `n_ubatch=64`, `n_seq_max=8`, `n_threads=4` are the defaults for this box.
+- `n_batch=64`, `n_ubatch=64`, `n_threads=4` are the defaults for this box.
 - Zero-Magic: no number reaches the UI that is not computed in the engine and carried on the wire.
 
 ## Review Focus

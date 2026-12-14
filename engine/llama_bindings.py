@@ -97,12 +97,31 @@ _ABI: dict[type[ctypes.Structure], tuple[int, dict[str, int]]] = {
                                "offload_kqv": 113, "swa_full": 116, "kv_unified": 117}),
     LlamaTokenData: (12, {}), LlamaTokenDataArray: (32, {}), LlamaSamplerChainParams: (1, {}),
 }
-for _struct, (_size, _fields) in _ABI.items():
-    assert ctypes.sizeof(_struct) == _size, f"ABI drift: sizeof({_struct.__name__})"
-    for _field, _off in _fields.items():
-        _got = getattr(_struct, _field).offset
-        assert _got == _off, f"ABI drift: {_struct.__name__}.{_field}={_got}, want {_off}"
-del _struct, _size, _fields, _field, _off, _got
+class ABIDrift(RuntimeError):
+    """The loaded llama.cpp disagrees with this module's struct declarations."""
+
+
+def _validate_abi(table: dict[type[ctypes.Structure], tuple[int, dict[str, int]]]) -> None:
+    """Raise ABIDrift unless every declared size and offset matches our ctypes classes.
+
+    Deliberately not `assert`: under `python -O` an assert vanishes, and a vanished ABI
+    check means silent memory corruption instead of a loud error.
+    """
+    for struct, (size, fields) in table.items():
+        got_size = ctypes.sizeof(struct)
+        if got_size != size:
+            raise ABIDrift(
+                f"sizeof({struct.__name__}) = {got_size}, expected {size}. "
+                "The fetched headers and the ctypes declaration disagree — re-run "
+                "scripts/fetch_llama.sh, or update engine/llama_bindings.py for a new tag."
+            )
+        for field, off in fields.items():
+            got = getattr(struct, field).offset
+            if got != off:
+                raise ABIDrift(f"{struct.__name__}.{field} is at offset {got}, expected {off}")
+
+
+_validate_abi(_ABI)
 
 _L: Any = SimpleNamespace()          # bound symbols, filled by load_libraries()
 _LOADED_FROM: Path | None = None
@@ -391,6 +410,10 @@ class Context:
     def _h(self) -> int:
         if not self._ctx:
             raise RuntimeError("Context is closed")
+        # llama_context borrows the model's memory; decoding after Model.close() is a
+        # use-after-free that segfaults the process (proven by the Task 1 reviewer).
+        if not self._model._ptr:
+            raise RuntimeError("Context's Model was closed before the Context")
         return self._ctx
 
     def decode(self, tokens: Sequence[int], pos0: int, seq_id: int,

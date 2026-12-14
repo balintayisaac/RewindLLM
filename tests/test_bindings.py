@@ -138,3 +138,41 @@ def test_model_close(lib_dir: Path, model_path: Path) -> None:
     m.close()  # idempotent
     with pytest.raises(RuntimeError):
         _ = m.vocab
+
+
+def test_context_after_model_close_raises(lib_dir: Path, model_path: Path) -> None:
+    """Closing the model under a live context must raise, not segfault.
+
+    llama_context borrows the model's memory, so this was a real use-after-free
+    (reviewer reproduced exit 139) until _h() started checking the model.
+    """
+    load_libraries(lib_dir)
+    m = Model(model_path)
+    c = Context(m, n_ctx=64, n_batch=64, n_ubatch=8, n_seq_max=1)
+    c.decode([11], 0, 0)
+    m.close()
+    with pytest.raises(RuntimeError, match="Model was closed"):
+        c.decode([11], 1, 0)
+    c.close()
+
+
+def test_abi_validation_raises_on_drift() -> None:
+    """The guard must be a raise, not an assert: `python -O` strips asserts."""
+    import engine.llama_bindings as b
+    bad = {b.LlamaContextParams: (121, {})}
+    with pytest.raises(b.ABIDrift, match="expected 121"):
+        b._validate_abi(bad)
+    bad_offset = {b.LlamaBatch: (56, {"logits": 47})}
+    with pytest.raises(b.ABIDrift, match="offset 48, expected 47"):
+        b._validate_abi(bad_offset)
+
+
+def test_import_survives_optimized_mode() -> None:
+    """Importing under -O must still work (and still validate)."""
+    import subprocess
+    import sys
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[1]
+    proc = subprocess.run([sys.executable, "-O", "-c", "import engine.llama_bindings"],
+                          cwd=root, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr

@@ -1,0 +1,140 @@
+"""Bindings gate: the ctypes layer must load, tokenize, decode, and free cleanly.
+
+Every number asserted here was measured on the gate model
+(`syntara-draft-0.5b-q8_0.gguf`, 24 layers, vocab 151,936). If a different model
+answers, these assertions fail loudly rather than silently passing (checklist T3).
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from engine.llama_bindings import Context, Model, load_libraries
+
+GATE_VOCAB = 151_936
+PROMPT = "<|im_start|>user\nhello<|im_end|>"
+
+
+@pytest.fixture(scope="module")
+def model(lib_dir: Path, model_path: Path) -> Model:
+    load_libraries(lib_dir)
+    m = Model(model_path)
+    yield m
+    m.close()
+
+
+@pytest.fixture()
+def ctx(model: Model) -> Context:
+    c = Context(model, n_ctx=256, n_batch=64)
+    yield c
+    c.close()
+
+
+def test_model_dims(model: Model) -> None:
+    assert model.n_layer == 24
+    assert model.n_head == 14
+    assert model.n_head_kv == 2
+    assert model.n_embd == 896
+    assert model.head_dim == 64
+    assert model.n_ctx_train == 32768
+    assert model.vocab.n_tokens == GATE_VOCAB
+    # derived / descriptive accessors must be self-consistent
+    assert model.n_swa == 0  # qwen2 has no sliding window
+    assert model.n_params > 0
+    assert model.rope_type == 2  # LLAMA_ROPE_TYPE_NEOX — qwen2 rotates non-interleaved
+    assert model.desc
+
+
+def test_meta_roundtrip(model: Model) -> None:
+    meta = model.meta
+    assert meta, "meta dict is empty"
+    print(f"general.architecture = {meta.get('general.architecture')!r} "
+          f"({len(meta)} keys)")
+    assert "general.architecture" in meta
+    assert meta["general.architecture"].strip()
+    # architecture dims must come from the C API, not from meta strings
+    assert int(meta["qwen2.block_count"]) == model.n_layer
+
+
+def test_tokenize_detokenize_roundtrip(model: Model) -> None:
+    ids = model.vocab.tokenize(PROMPT, add_special=False)
+    assert ids, "tokenizer returned no tokens"
+    pieces = b"".join(model.vocab.token_to_piece(t) for t in ids)
+    assert pieces.decode("utf-8") == PROMPT
+
+
+def test_decode_single_token(ctx: Context) -> None:
+    ctx.decode([11], 0, 0)
+    logits = ctx.last_logits()
+    assert logits.shape == (GATE_VOCAB,)
+    assert logits.dtype == np.float32
+    assert np.isfinite(logits).all()
+    assert not np.all(logits == logits[0]), "logits are constant — wrong pointer?"
+
+
+def test_last_logits_is_a_copy(ctx: Context) -> None:
+    ctx.decode([11], 0, 0)
+    first = ctx.last_logits()
+    snapshot = first.copy()
+    ctx.decode([12], 1, 0)
+    assert np.array_equal(first, snapshot), "last_logits() returned a live view of C memory"
+
+
+def test_decode_200_tokens_chunks(ctx: Context) -> None:
+    tokens = [11 + (i % 40) for i in range(200)]
+    ctx.decode(tokens, 0, 0)  # must chunk into 64-token slices, not raise
+    logits = ctx.last_logits()
+    assert logits.shape == (GATE_VOCAB,)
+    assert np.isfinite(logits).all()
+
+
+def test_seq_cp_config(model: Model) -> None:
+    ctx = Context(model, n_ctx=256, n_seq_max=4)
+    try:
+        # b6500 reports 20 bytes for a pristine sequence — the state header is
+        # never zero, so "empty" is measured against an untouched slot, not 0.
+        pristine = ctx.seq_get_size(2)
+        ctx.decode([11, 12, 13], 0, 0)
+        assert ctx.seq_get_size(0) > pristine
+        assert ctx.seq_get_size(1) == pristine
+        ctx.seq_cp(0, 1)
+        assert ctx.seq_get_size(1) == ctx.seq_get_size(0)
+        assert ctx.seq_get_size(2) == pristine
+    finally:
+        ctx.close()
+
+
+def test_seq_rm_and_blob_roundtrip(model: Model) -> None:
+    ctx = Context(model, n_ctx=256, n_seq_max=2)
+    try:
+        pristine = ctx.seq_get_size(0)
+        ctx.decode([11, 12, 13], 0, 0)
+        blob = ctx.seq_get_data(0)
+        assert len(blob) == ctx.seq_get_size(0) > pristine
+        assert ctx.seq_rm(0, 0, -1) is True
+        assert ctx.seq_get_size(0) == pristine
+        assert ctx.seq_set_data(blob, 0) == len(blob)
+        assert ctx.seq_get_size(0) == len(blob)
+    finally:
+        ctx.close()
+
+
+def test_context_close_is_idempotent_and_frees(model: Model) -> None:
+    ctx = Context(model, n_ctx=64)
+    ctx.decode([11], 0, 0)
+    ctx.close()
+    ctx.close()  # second close must be a no-op, not a double free
+    with pytest.raises(RuntimeError):
+        ctx.decode([11], 0, 0)
+
+
+def test_model_close(lib_dir: Path, model_path: Path) -> None:
+    load_libraries(lib_dir)  # idempotent
+    m = Model(model_path)
+    assert m.vocab.n_tokens == GATE_VOCAB
+    m.close()
+    m.close()  # idempotent
+    with pytest.raises(RuntimeError):
+        _ = m.vocab

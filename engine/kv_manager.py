@@ -1,9 +1,8 @@
 """KV snapshots, restore and resume over one ``llama_context``.
 
 Measured on the 0.5B gate model (do not "improve" without re-probing):
-* 32 tokens -> **394,204 B at ``n_seq_max=4``** (394,220 B at 8) = 12,318 B/token:
-  the 12,288 B arithmetic prediction plus a ~1 KB state header. A pristine
-  sequence is 20 B there (36 B at 8), so measure at ``n_tokens >= 16``.
+* 32 tokens -> **394,204 B at ``n_seq_max=4``** (394,220 B at 8): 12,288 B/token
+  of cells plus a header of ``588 + 4·n_seq_max + 12·n`` bytes.
 * ``seq_rm + seq_set_data``: ~0.07 ms median, 0.24 ms max for 32 tokens.
 * LZ4 is framing/integrity, not a memory lever (design 1.025x, this box 1.0000x).
 * A blob carries cells, **not logits**: ``restore`` is cheap, ``resume`` pays one
@@ -11,13 +10,16 @@ Measured on the 0.5B gate model (do not "improve" without re-probing):
 
 Hard-won rule (Task 3 review): **raw cells in memory, an LZ4 frame on disk**, one
 place that decodes a frame. ``seq_set_data`` returns 0 for a frame it cannot
-read; discarding that return value made ``restore`` a silent no-op. Both the
-binding and this manager now raise on any length mismatch.
+read; discarding that return value made ``restore`` a silent no-op.
 Restore order is load-bearing (§7.4): ``seq_rm(pos+1)`` -> ``set_data`` ->
 ``seq_rm(pos)`` -> decode the last token.
 
-Invariant: a blob id identifies the cells under (lease, epoch, lineage, pos), and
-lineage changes whenever a different blob's cells are loaded into the lease.
+This class is the **sole owner of KV mutation**. Cells change on forward decode
+as well as on restore, so every mutation this object performs advances a
+per-sequence ``revision`` and maintains the exact live ``tail``; a snapshot can
+only be taken at that tail. Invariant: a blob id names the cells under (lease,
+epoch, revision, position); revision advances on every mutation, so an id can
+never describe cells that have since changed.
 """
 from __future__ import annotations
 
@@ -26,7 +28,7 @@ import shutil
 import time
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,9 +45,7 @@ DISK_FREE_FRACTION = 0.5         # spill may never use more than half the free s
 MIN_MEASURE_TOKENS = 16          # below this the state header inflates B/token
 SNAPSHOT_EVERY_MAX = 64          # usability floor, not a budget guarantee
 RAM_FRACTION = 0.35
-PREFIX_TOLERANCE_DIVISOR = 8     # prefix check slack is 1/8 of one predicted token
-STATE_HEADER_BYTES = 588         # fixed state-blob header, measured on b6500
-STATE_HEADER_PER_SEQ = 4         # plus 4 B per sequence slot
+PER_CELL_OVERHEAD_BYTES = 12     # measured metadata per cell inside a state blob
 
 
 @dataclass
@@ -66,7 +66,7 @@ class KVBlob:
     pins: int = 0
     last_used: float = 0.0
     epoch: int = 0
-    lineage: str = "own"
+    revision: int = 0
     fingerprint: str = ""
     n_tokens: int = 0
     snapshot_ms: float = 0.0
@@ -89,12 +89,13 @@ class MemoryBudgetError(RuntimeError):
 
 
 class SeqPool:
-    """Leases the ``n_seq_max`` sequence ids; every lease is an (epoch, lineage).
+    """Leases the ``n_seq_max`` sequence ids; every lease is an epoch.
 
-    ``release`` wipes the sequence, bumps its epoch and clears its lineage, so no
-    cell can leak into the next lease and a snapshot id can never collide with the
-    previous branch. ``ctx`` is required: a pool that cannot wipe is a stale-cell
-    bug waiting to happen.
+    ``release`` wipes the sequence and bumps its epoch, so no cell can leak into
+    the next lease and a snapshot id can never collide with the previous branch.
+    ``ctx`` is required: a pool that cannot wipe is a stale-cell bug waiting to
+    happen. The pool does not know the ``KVManager``'s revision/tail state; the
+    manager reconciles on the epoch change (see ``KVManager._sync``).
     """
 
     def __init__(self, n_seq_max: int, ctx: Context) -> None:
@@ -104,13 +105,11 @@ class SeqPool:
         self._n, self._ctx = int(n_seq_max), ctx
         self._live: set[int] = set()
         self._epochs = [0] * self._n
-        self._lineages = ["own"] * self._n
 
     def acquire(self) -> int:
         for seq in range(self._n):
             if seq not in self._live:
                 self._live.add(seq)
-                self._lineages[seq] = "own"       # decoded from its own start
                 return seq
         raise RuntimeError(f"seq pool exhausted: {self._n}/{self._n} sequences live")
 
@@ -121,17 +120,9 @@ class SeqPool:
         self._ctx.seq_rm(seq, 0, -1)              # no stale cells survive a lease
         self._live.discard(seq)
         self._epochs[seq] += 1
-        self._lineages[seq] = ""
 
     def epoch(self, seq: int) -> int:
         return self._epochs[int(seq)]
-
-    def lineage(self, seq: int) -> str:
-        """Which cells the lease holds: ``"own"``, a blob id, or ``""`` when released."""
-        return self._lineages[int(seq)]
-
-    def set_lineage(self, seq: int, lineage: str) -> None:
-        self._lineages[int(seq)] = lineage
 
     def live(self) -> list[int]:
         return sorted(self._live)
@@ -195,7 +186,11 @@ _LOGGED_BPT: set[tuple[str, int, int]] = set()
 def resolve_bpt(predicted: int, measured: int | None,
                 log: Callable[[str], None] | None = None, fingerprint: str = "") -> int:
     """The measured value wins; the delta is logged once per model-fingerprint, so two
-    models in one process each log their own divergence instead of suppressing it."""
+    models in one process each log their own divergence instead of suppressing it.
+
+    Whatever comes back feeds ``snapshot_every_default``/``ceiling_bytes`` — budget
+    policy only. Snapshot correctness never uses it.
+    """
     if measured is None or measured <= 0:
         if predicted <= 0:
             raise ValueError(f"no usable bytes/token: predicted={predicted} measured={measured}")
@@ -221,7 +216,21 @@ def context_fingerprint(ctx: Context) -> str:
 
 
 class KVManager:
-    """LRU-managed KV blobs with spill-to-disk, pinning and a raw-size budget."""
+    """Sole owner of KV mutation, snapshots, spill and budget.
+
+    ``ctx`` is exposed for ``last_logits()`` and telemetry only: mutating it
+    directly (``ctx.decode``, ``ctx.seq_rm``, ...) changes cells behind the
+    manager's back, which invalidates ``revision``/``tail`` and therefore every
+    blob id. All mutation goes through ``decode``/``seq_rm``/``seq_cp``/
+    ``restore``/``resume``.
+
+    ``bytes_per_token`` is **budget policy and telemetry only, never
+    correctness** — snapshots are checked against the exact live tail, not
+    against arithmetic. Measure it at the longest position you will snapshot:
+    the real blob is ``588 + 4·n_seq_max + 12·n + n·cell_bytes``, so a value
+    measured at 16 tokens is header-inflated, and a 4096-token snapshot is where
+    that inflation used to show up as a bogus bound failure.
+    """
 
     def __init__(self, ctx: Context, budget_bytes: int = DEFAULT_BUDGET_BYTES,
                  spill_dir: Path = DEFAULT_SPILL_DIR, pool: SeqPool | None = None,
@@ -237,93 +246,128 @@ class KVManager:
         self._fingerprint = fingerprint or context_fingerprint(ctx)
         self._bytes_per_token = int(bytes_per_token) if bytes_per_token else None
         self._blobs: OrderedDict[str, KVBlob] = OrderedDict()
-        self._own_lineage: dict[int, str] = {}       # used when there is no SeqPool
-        self._tags: dict[str, str] = {}              # lineage id -> short unique tag
+        self._revision: dict[int, int] = {}
+        self._tail: dict[int, int | None] = {}
+        self._epoch_seen: dict[int, int] = {}
         self._evictions = self._hits = self._disk_capped = 0
 
     @property
     def fingerprint(self) -> str:
         return self._fingerprint
 
-    def _bpt(self) -> int:
-        """Measured bytes/token when the session supplied it, else the arithmetic one."""
-        if self._bytes_per_token is not None:
-            return self._bytes_per_token
-        m = self._ctx.model
-        return predict_kv_bytes_per_token(m.n_layer, m.n_head_kv, m.head_dim)
+    @property
+    def ctx(self) -> Context:
+        """For ``last_logits()``/telemetry; mutate through this class, never the ctx."""
+        return self._ctx
 
-    def _lease(self, seq_id: int) -> tuple[int, str]:
-        """(epoch, lineage) of the lease: what cells this sequence currently holds."""
-        if self._pool is not None:
-            return self._pool.epoch(seq_id), self._pool.lineage(seq_id) or "own"
-        return 0, self._own_lineage.get(int(seq_id), "own")
+    def _sync(self, seq_id: int) -> None:
+        """Reconcile with the pool: a new epoch means release wiped the cells."""
+        if self._pool is None:
+            return
+        seq_id, epoch = int(seq_id), self._pool.epoch(seq_id)
+        seen = self._epoch_seen.get(seq_id)
+        if seen is None:
+            self._epoch_seen[seq_id] = epoch
+        elif seen != epoch:
+            self._epoch_seen[seq_id] = epoch
+            self._tail[seq_id] = None
+            self._revision[seq_id] = self._revision.get(seq_id, 0) + 1
 
-    def _set_lineage(self, seq_id: int, lineage: str) -> None:
-        if self._pool is not None:
-            self._pool.set_lineage(seq_id, lineage)
-        else:
-            self._own_lineage[int(seq_id)] = lineage
+    def _bump(self, seq_id: int) -> None:
+        self._revision[int(seq_id)] = self._revision.get(int(seq_id), 0) + 1
 
-    def _lineage_tag(self, lineage: str) -> str:
-        """A short tag that is unique for distinct lineages (hash first, suffix on a clash)."""
-        tag = self._tags.get(lineage)
-        if tag is None:
-            tag = hashlib.sha256(lineage.encode("utf-8")).hexdigest()[:8]
-            while tag == "o" or tag in self._tags.values():
-                tag += "x"
-            self._tags[lineage] = tag
-        return tag
+    def revision(self, seq_id: int) -> int:
+        """How many mutations this manager has performed on the sequence."""
+        self._sync(seq_id)
+        return self._revision.get(int(seq_id), 0)
 
-    def _blob_id(self, seq_id: int, epoch: int, lineage: str, upto_pos: int) -> str:
-        if lineage == "own":
-            return f"{seq_id}.{epoch}.o:{upto_pos}"
-        same = self._blobs.get(lineage)
-        if same is not None and same.upto_pos == upto_pos:
-            return lineage                  # the lease holds exactly this blob's cells
-        return f"{seq_id}.{epoch}.{self._lineage_tag(lineage)}:{upto_pos}"
+    def tail(self, seq_id: int) -> int | None:
+        """The last decoded position, or ``None`` when the sequence holds no cells."""
+        self._sync(seq_id)
+        return self._tail.get(int(seq_id))
+
+    # -- mutation (the only way cells may change) --------------------------
+    def decode(self, seq_id: int, tokens: Sequence[int], pos0: int,
+               logits_last: bool = True) -> None:
+        """Decode ``tokens`` at ``pos0..``; an append (Task 4/6 never decode into a hole)."""
+        self._sync(seq_id)
+        self._ctx.decode(tokens, pos0, seq_id, logits_last=logits_last)
+        self._bump(seq_id)
+        end = int(pos0) + len(tokens) - 1
+        current = self._tail.get(int(seq_id))
+        self._tail[int(seq_id)] = end if current is None else max(current, end)
+
+    def seq_rm(self, seq_id: int, p0: int, p1: int = -1) -> bool:
+        self._sync(seq_id)
+        removed = self._ctx.seq_rm(seq_id, p0, p1)
+        self._bump(seq_id)
+        self._tail[int(seq_id)] = _tail_after_rm(self._tail.get(int(seq_id)), p0, p1)
+        return removed
+
+    def seq_cp(self, src: int, dst: int, p0: int = -1, p1: int = -1) -> None:
+        self._sync(src)
+        self._sync(dst)
+        self._ctx.seq_cp(src, dst, p0, p1)
+        self._bump(src)
+        self._bump(dst)
+        source = self._tail.get(int(src))
+        if source is not None:
+            high = source if p1 < 0 else min(int(p1) - 1, source)
+            if high >= max(int(p0), 0):
+                current = self._tail.get(int(dst))
+                self._tail[int(dst)] = high if current is None else max(current, high)
 
     # -- snapshots ---------------------------------------------------------
-    def snapshot(self, seq_id: int, upto_pos: int) -> KVBlob:
-        """Capture seq cells **``[0, upto_pos]``** (raw in memory, LZ4 on disk)."""
-        if upto_pos < 0:
-            raise ValueError(f"upto_pos must be >= 0, got {upto_pos}")
+    def snapshot(self, seq_id: int, upto_pos: int | None = None) -> KVBlob:
+        """Capture the cells ``[0, live tail]`` (raw in memory, LZ4 on disk)."""
+        self._sync(seq_id)
+        tail = self._tail.get(int(seq_id))
+        if tail is None:
+            raise ValueError(f"sequence {seq_id} is empty: nothing to snapshot")
+        if upto_pos is None:
+            upto_pos = tail
+        elif int(upto_pos) != tail:
+            raise ValueError(
+                f"snapshot(seq={seq_id}, upto_pos={upto_pos}) is not the live tail "
+                f"({tail}): decode up to {upto_pos} or truncate to it first")
         t0 = time.perf_counter()
-        epoch, lineage = self._lease(seq_id)
-        blob_id = self._blob_id(seq_id, epoch, lineage, upto_pos)
+        epoch = self._pool.epoch(seq_id) if self._pool is not None else 0
+        revision = self._revision.get(int(seq_id), 0)
+        blob_id = f"{seq_id}.{epoch}.r{revision}:{upto_pos}"
         existing = self._blobs.get(blob_id)
-        if existing is not None:           # same cells under (lease, epoch, lineage, pos)
+        if existing is not None:      # exact (seq, epoch, revision, pos): same cells
             self._hits += 1
             existing.last_used = time.monotonic()
             self._blobs.move_to_end(blob_id)
             return existing
         raw = self._ctx.seq_get_data(seq_id)
-        if not raw:
-            raise RuntimeError(f"seq {seq_id} produced an empty state blob")
-        bpt = self._bpt()
-        header = STATE_HEADER_BYTES + STATE_HEADER_PER_SEQ * self._ctx.n_seq_max
-        expected = (upto_pos + 1) * bpt + header
-        tolerance = max(64, bpt // PREFIX_TOLERANCE_DIVISOR)
-        if len(raw) > expected + tolerance:
-            raise ValueError(
-                f"sequence {seq_id} has cells beyond upto_pos={upto_pos}: state is {len(raw):,} B, "
-                f"a {upto_pos + 1}-token prefix is ~{expected:,} B; truncate first")
-        if len(raw) < expected - tolerance:
-            raise ValueError(
-                f"sequence {seq_id} has fewer than {upto_pos + 1} cells: state is {len(raw):,} B, "
-                f"a {upto_pos + 1}-token prefix is ~{expected:,} B; decode the missing tokens "
-                "first")
-        blob = KVBlob(blob_id=blob_id, seq_id=int(seq_id), upto_pos=int(upto_pos),
-                      raw_bytes=len(raw), data=raw, disk_path=None, pins=0,
-                      last_used=time.monotonic(), epoch=epoch, lineage=lineage,
-                      fingerprint=self._fingerprint, n_tokens=int(upto_pos) + 1,
+        n_tokens = int(upto_pos) + 1
+        if not raw or len(raw) <= PER_CELL_OVERHEAD_BYTES * n_tokens:
+            raise RuntimeError(
+                f"seq {seq_id} produced {len(raw)} B for {n_tokens} tokens — the live "
+                "tail says there should be cells here")
+        blob = KVBlob(blob_id=self._unique_id(blob_id), seq_id=int(seq_id),
+                      upto_pos=int(upto_pos), raw_bytes=len(raw), data=raw, disk_path=None,
+                      pins=0, last_used=time.monotonic(), epoch=epoch, revision=revision,
+                      fingerprint=self._fingerprint, n_tokens=n_tokens,
                       snapshot_ms=(time.perf_counter() - t0) * 1e3)
-        self._blobs[blob_id] = blob
+        self._blobs[blob.blob_id] = blob
         self.enforce_budget()
         return blob
 
+    def _unique_id(self, base: str) -> str:
+        """Ids already carry (epoch, revision); a clash can only come from a context
+        mutated behind the manager's back, so disambiguate instead of overwriting."""
+        candidate = base
+        while candidate in self._blobs:
+            candidate += "x"
+        return candidate
+
+    # -- restore / resume --------------------------------------------------
     def restore(self, seq_id: int, blob: KVBlob) -> float:
         """Put the blob's cells back; returns the seconds spent in the KV calls
         (disk decompression is I/O and happens before the timer)."""
+        self._sync(seq_id)
         self._check_blob(blob)
         data = self._materialise(blob)
         if len(data) != blob.raw_bytes:
@@ -333,7 +377,8 @@ class KVManager:
         self._ctx.seq_rm(seq_id, blob.upto_pos + 1, -1)
         self._ctx.seq_set_data(data, seq_id)
         elapsed = time.perf_counter() - t0
-        self._set_lineage(seq_id, blob.blob_id)     # only after the C call succeeded
+        self._bump(seq_id)
+        self._tail[int(seq_id)] = blob.upto_pos
         blob.last_used = time.monotonic()
         self._blobs.move_to_end(blob.blob_id)
         return elapsed
@@ -347,8 +392,8 @@ class KVManager:
                 f"last_pos={last_pos} is beyond blob {blob.blob_id} "
                 f"(upto_pos={blob.upto_pos}): restoring would leave a hole")
         self.restore(seq_id, blob)               # fingerprint-checked, cells .. upto_pos
-        self._ctx.seq_rm(seq_id, int(last_pos), -1)   # free the cell we will re-create
-        self._ctx.decode([int(last_token)], int(last_pos), seq_id)
+        self.seq_rm(seq_id, int(last_pos))       # free the cell we will re-create
+        self.decode(seq_id, [int(last_token)], int(last_pos))
         return self._ctx.last_logits()
 
     def _check_blob(self, blob: KVBlob) -> None:
@@ -383,6 +428,7 @@ class KVManager:
         path.unlink(missing_ok=True)
         return data
 
+    # -- lookup / lifecycle ------------------------------------------------
     def get(self, blob_id: str) -> KVBlob | None:
         """Blob by id, or ``None`` (Tasks 4/6 should not reach into ``_blobs``)."""
         return self._blobs.get(blob_id)
@@ -430,6 +476,7 @@ class KVManager:
         self._blobs.clear()
         self._evictions = self._hits = self._disk_capped = 0
 
+    # -- budget ------------------------------------------------------------
     def enforce_budget(self) -> None:
         """Spill LRU unpinned blobs until live bytes fit; pinned overflow raises."""
         while self._payload(True) > self._budget:
@@ -487,3 +534,15 @@ class KVManager:
         return SnapshotStats(count=len(self._blobs), live_bytes=self._payload(True),
                              disk_bytes=self._payload(False), evictions=self._evictions,
                              hits=self._hits, disk_capped=self._disk_capped)
+
+
+def _tail_after_rm(tail: int | None, p0: int, p1: int) -> int | None:
+    """New live tail after ``seq_rm(p0, p1)`` with the bindings' semantics."""
+    if tail is None:
+        return None
+    start = max(int(p0), 0)
+    if start > tail:
+        return tail                              # nothing at or after start
+    if int(p1) < 0 or int(p1) - 1 >= tail:
+        return start - 1 if start > 0 else None
+    return tail                                  # a middle/prefix chunk was removed

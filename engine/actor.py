@@ -150,17 +150,43 @@ class SessionCore:
 
     State transitions (``done`` means *generation finished*, not *session closed*):
 
-    | from / call    | begin | step | start | pause | fork/rewind/swap/resume_to | close |
-    |----------------|-------|------|-------|-------|----------------------------|-------|
-    | new            | ok    | no   | no    | -     | no (no nodes yet)          | yes   |
-    | running        | no    | ok   | ok    | ok    | ok                         | yes   |
-    | paused         | no    | no   | resume| ok    | ok                         | yes   |
-    | done           | no    | no   | -     | -     | ok (inspect and fork)      | yes   |
-    | error          | no    | no   | no    | no    | no                         | yes   |
+    **SessionCore methods** (``ok`` may note the state it lands in; ``raises`` is a
+    ``RuntimeError``/``KeyError``; ``no-op`` leaves the state unchanged):
+
+    | method      | new           | running      | paused     | done       | error  |
+    |-------------|---------------|--------------|------------|------------|--------|
+    | begin       | ok->running   | raises       | raises     | raises     | raises |
+    | step        | raises        | ok (or done) | raises     | raises     | raises |
+    | pause       | no-op         | ok->paused   | no-op      | no-op      | no-op  |
+    | resume      | raises        | raises       | ok->running| raises     | raises |
+    | fork        | raises        | ok (or done) | ok         | ok         | raises |
+    | rewind      | raises(Key)   | ok->paused   | ok->paused | ok->paused | raises |
+    | swap_active | same as rewind|              |            |            |        |
+    | resume_to   | raises(Key)   | ok           | ok         | ok->running| raises |
+    | close       | ok            | ok           | ok         | ok         | ok     |
+
+    "or done": reaching ``max_tokens`` at that call finishes the session
+    (``done_reason="max_tokens"``) instead of leaving a steppable-looking ``running``.
+
+    **Actor commands** (``error`` means one ``ErrorEvent`` and no state change;
+    ``state`` is a ``StateEvent`` with the unchanged state):
+
+    | command     | new   | running      | paused      | done            | error      |
+    |-------------|-------|--------------|-------------|-----------------|------------|
+    | begin       | ok    | error        | error       | error           | error      |
+    | start       | error | runs         | resume,runs | state (+Done 1x)| error+state|
+    | step        | error | one node     | error       | error           | error      |
+    | pause       | no-op | ok           | no-op       | no-op           | no-op      |
+    | fork        | error | ok           | ok          | ok              | error      |
+    | rewind/swap | error | ok           | ok          | ok              | error      |
+    | resume_to   | error | ok           | ok          | ok              | error      |
+    | tree/export | ok    | ok           | ok          | ok              | ok         |
+    | stop        | ok    | ok           | ok          | ok              | ok         |
     """
 
     def __init__(self, cfg: SessionConfig, prompt_tokens: list[int],
-                 sampler: SamplerConfig) -> None:
+                 sampler: SamplerConfig, model: Model | None = None) -> None:
+        """``model`` may be caller-owned (shared across sessions); then it is not closed."""
         self._cfg = cfg
         self._prompt_tokens = [int(token) for token in prompt_tokens]
         self._owner: int | None = None
@@ -170,7 +196,8 @@ class SessionCore:
         self._done_reason: str | None = None
         self._generated = 0
         self._seq: int | None = None
-        self._model = Model(Path(cfg.model_path))
+        self._owns_model = model is None
+        self._model = Model(Path(cfg.model_path)) if model is None else model
         self._ctx = Context(self._model, n_ctx=cfg.n_ctx, n_batch=cfg.n_batch,
                             n_ubatch=cfg.n_ubatch, n_seq_max=cfg.n_seq_max,
                             n_threads=cfg.n_threads)
@@ -286,6 +313,12 @@ class SessionCore:
         self._state = "error"
         self._done_reason = reason
 
+    def finish(self, reason: str = "max_tokens") -> None:
+        """End generation normally (``done``) without closing the session."""
+        self._require_owner_thread()
+        self._state = "done"
+        self._done_reason = reason
+
     # -- branches -----------------------------------------------------------
     def fork(self, node_id: str, token_id: int,
              cfg: SamplerConfig | None = None) -> NodeEvent:
@@ -303,6 +336,8 @@ class SessionCore:
         self._seq = fresh
         self._generated += 1
         self._note_eog(child)
+        if self._state == "running" and not self.can_step():
+            self.finish("max_tokens")
         return NodeEvent(self._node_wire(child))
 
     def rewind(self, node_id: str) -> StateEvent:
@@ -348,6 +383,8 @@ class SessionCore:
         self._generated += 1
         self._state = "running"
         self._note_eog(child)
+        if self._state == "running" and not self.can_step():
+            self.finish("max_tokens")
         return NodeEvent(self._node_wire(child))
 
     # -- reporting ----------------------------------------------------------
@@ -404,7 +441,8 @@ class SessionCore:
             except Exception:                     # noqa: BLE001 — closing must finish
                 pass
         self._kv.close()                          # drops blobs and closes the context
-        self._model.close()
+        if self._owns_model:
+            self._model.close()
         self._state = "done"
 
 
@@ -440,9 +478,13 @@ class EngineActor:
         self._pending: set[concurrent.futures.Future] = set()
         self._emit_lock = threading.Lock()      # closes the check-then-create race
         self._next_seq = 0
+        self._done_emitted = False
         self.events_discarded = 0
 
     def start(self) -> None:
+        """Spawn the worker (once). The actor only closes a core it bound itself:
+        if this preflight raises (core already bound or closed) the caller still
+        owns the core and must close it."""
         if self._closed:
             raise RuntimeError("EngineActor is stopped")
         if self._thread is not None:
@@ -544,15 +586,28 @@ class EngineActor:
             with self._emit_lock:
                 self._pending.discard(future)
 
+    def _emit_done(self, reason: str) -> None:
+        """A terminal DoneEvent is emitted at most once per session."""
+        if self._done_emitted:
+            return
+        self._done_emitted = True
+        self._emit(DoneEvent(reason))
+
     def _step_failed(self, exc: Exception) -> None:
-        """``core.step()`` failed while the session was running: unrecoverable."""
+        """``core.step()`` failed: fatal only if it came from the decode path."""
         message, kind = str(exc), type(exc).__name__
         self._emit(ErrorEvent(message, kind))
-        if self._core.state != "running":
-            return                                # a state error, not a decode failure
-        self._core.fail(message)
-        self._emit(StateEvent(self._core.state, self._core.active_node_id))
-        self._emit(DoneEvent("error"))
+        core = self._core
+        if core.state != "running":
+            return                                # a state guard; the session is intact
+        if core.can_step():
+            core.fail(message)                    # decode/engine failure: unrecoverable
+            self._emit(StateEvent(core.state, core.active_node_id))
+            self._emit_done("error")
+            return
+        core.finish("max_tokens")                 # running but nothing left to step
+        self._emit(StateEvent(core.state, core.active_node_id))
+        self._emit_done(core.done_reason or "max_tokens")
 
     def _dispatch(self, cmd: Command) -> None:
         core = self._core
@@ -569,14 +624,20 @@ class EngineActor:
             if core.state != "running":
                 self._emit(StateEvent(core.state, core.active_node_id))
                 if core.state == "done":
-                    self._emit(DoneEvent(core.done_reason or "done"))
+                    self._emit_done(core.done_reason or "done")
         elif cmd.op == "start":
+            if core.state == "error":
+                self._emit(ErrorEvent(core.done_reason or "session is in error state",
+                                      "RuntimeError"))
+                self._emit(StateEvent(core.state, core.active_node_id))
+                return
+            if core.state == "new":
+                raise RuntimeError("start requires begin() first")
             if core.state == "paused":
                 core.resume()
-            if core.state != "running":
+            if core.state == "done":
                 self._emit(StateEvent(core.state, core.active_node_id))
-                if core.state == "done":
-                    self._emit(DoneEvent(core.done_reason or "done"))
+                self._emit_done(core.done_reason or "done")
                 return
             while core.can_step() and not self._pause.is_set() and not self._closed:
                 try:
@@ -589,7 +650,7 @@ class EngineActor:
                 core.pause()
             self._emit(StateEvent(core.state, core.active_node_id))
             if core.state == "done":
-                self._emit(DoneEvent(core.done_reason or "done"))
+                self._emit_done(core.done_reason or "done")
         elif cmd.op == "pause":
             self._emit(core.pause())
         elif cmd.op == "fork":
@@ -606,6 +667,10 @@ class EngineActor:
             if cmd.node_id is None:
                 raise ValueError("resume_to requires node_id")
             self._emit(core.resume_to(cmd.node_id))
+            if core.state != "running":
+                self._emit(StateEvent(core.state, core.active_node_id))
+                if core.state == "done":
+                    self._emit_done(core.done_reason or "done")
         elif cmd.op == "tree":
             self._emit(core.snapshot_tree())
             self._emit(core.telemetry())

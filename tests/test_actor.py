@@ -42,9 +42,21 @@ PROMPT_IDS = [11, 12, 13, 14, 15, 16]      # valid ids; content is irrelevant he
 THREAD_NAME = "rewindllm-actor"
 
 
+_SHARED_MODEL: Model | None = None
+
+
 @pytest.fixture(scope="module", autouse=True)
-def libs(lib_dir: Path) -> None:
+def shared_model(lib_dir: Path, model_path: Path) -> Model:
+    """One loaded model for the whole module: each core adopts it and does not close it."""
+    global _SHARED_MODEL
     load_libraries(lib_dir)
+    model = Model(model_path)
+    _SHARED_MODEL = model
+    try:
+        yield model
+    finally:
+        _SHARED_MODEL = None
+        model.close()
 
 
 @pytest.fixture(autouse=True)
@@ -56,20 +68,24 @@ def _reclaim() -> None:
     assert leftovers == [], f"threads left running: {leftovers}"
 
 
-def _core(model_path: Path, tmp_path: Path,
-          max_tokens: int | None = None) -> SessionCore:
-    cfg = SessionConfig(model_path=model_path, n_ctx=512, n_seq_max=4,
+def _core(model_path: Path, tmp_path: Path, max_tokens: int | None = None,
+          n_ctx: int = 512) -> SessionCore:
+    assert _SHARED_MODEL is not None, "shared_model fixture did not run"
+    cfg = SessionConfig(model_path=model_path, n_ctx=n_ctx, n_seq_max=4,
                         budget_bytes=64 * 2**20, spill_dir=tmp_path / "spill")
-    core = SessionCore(cfg, PROMPT_IDS, SamplerConfig(temperature=0.0))
+    core = SessionCore(cfg, PROMPT_IDS, SamplerConfig(temperature=0.0),
+                       model=_SHARED_MODEL)
     core.max_tokens = max_tokens
     return core
 
 
-async def _next(actor: EngineActor, timeout: float = 20.0):
+async def _next(actor: EngineActor, timeout: float = 5.0):
+    if not actor._thread.is_alive() and actor.events.empty():
+        raise RuntimeError("worker thread is gone and no events are left")
     return await asyncio.wait_for(actor.events.get(), timeout)
 
 
-async def _until(actor: EngineActor, stop, timeout: float = 20.0) -> list:
+async def _until(actor: EngineActor, stop, timeout: float = 5.0) -> list:
     seen = []
     while True:
         event = await _next(actor, timeout)
@@ -166,7 +182,7 @@ def test_pause_submitted_with_start_takes_effect(model_path: Path,
             nodes_after = 0
             while True:
                 try:
-                    event = await asyncio.wait_for(actor.events.get(), 5.0)
+                    event = await asyncio.wait_for(actor.events.get(), 3.0)
                 except asyncio.TimeoutError:
                     return False, nodes_after
                 if isinstance(event, NodeEvent):
@@ -179,7 +195,12 @@ def test_pause_submitted_with_start_takes_effect(model_path: Path,
             actor.stop()
 
     async def scenario() -> None:
-        trials = [await one_trial() for _ in range(10)]
+        trials = []
+        for _ in range(10):
+            outcome = await one_trial()
+            trials.append(outcome)
+            if not outcome[0]:
+                break                     # fail fast; all ten run on a healthy emitter
         print(f"\npause race over 10 trials (paused?, nodes after pause): {trials}")
         assert all(paused for paused, _ in trials), f"pause lost: {trials}"
         assert all(nodes <= 1 for _, nodes in trials), f"pause split tokens: {trials}"
@@ -358,17 +379,14 @@ def test_unrecoverable_decode_failure_ends_in_error(model_path: Path,
                                                     tmp_path: Path) -> None:
     """A capacity overflow mid-stream must end the session, not loop forever."""
     async def scenario() -> None:
-        cfg = SessionConfig(model_path=model_path, n_ctx=64, n_seq_max=4,
-                            budget_bytes=64 * 2**20, spill_dir=tmp_path / "spill")
-        core = SessionCore(cfg, PROMPT_IDS, SamplerConfig(temperature=0.0))
-        core.max_tokens = 1000
+        core = _core(model_path, tmp_path, max_tokens=1000, n_ctx=64)
         actor = EngineActor(core, asyncio.get_running_loop())
         actor.start()
         try:
             actor.submit(Command("begin"))
             await _until(actor, lambda e: isinstance(e, NodeEvent))
             actor.submit(Command("start"))
-            events = await _until(actor, lambda e: isinstance(e, DoneEvent), timeout=30.0)
+            events = await _until(actor, lambda e: isinstance(e, DoneEvent), timeout=10.0)
             errors = [e for e in events if isinstance(e, ErrorEvent)]
             dones = [e for e in events if isinstance(e, DoneEvent)]
             print(f"\nfailure: {errors[-1].message!r}")
@@ -379,6 +397,15 @@ def test_unrecoverable_decode_failure_ends_in_error(model_path: Path,
             error = (await _until(actor, lambda e: isinstance(e, ErrorEvent)))[-1]
             assert "'error'" in error.message, error.message
             assert core.state == "error"
+
+            # start after error: one ErrorEvent naming the failure, no extra DoneEvent
+            actor.submit(Command("start"))
+            rest = await _until(
+                actor, lambda e: isinstance(e, StateEvent) and e.state == "error")
+            assert sum(1 for e in rest if isinstance(e, DoneEvent)) == 0
+            errors = [e for e in rest if isinstance(e, ErrorEvent)]
+            assert len(errors) == 1 and "capacity" in errors[0].message
+            assert sum(1 for e in rest if isinstance(e, StateEvent)) == 1
         finally:
             actor.stop()
 
@@ -396,7 +423,7 @@ def test_event_queue_bounds_memory(model_path: Path, tmp_path: Path) -> None:
             await _until(actor, lambda e: isinstance(e, NodeEvent))
             for _ in range(20):
                 actor.submit(Command("tree"))
-            for _ in range(500):
+            for _ in range(200):
                 if actor.events.qsize() == 8:
                     break
                 await asyncio.sleep(0.01)
@@ -405,7 +432,9 @@ def test_event_queue_bounds_memory(model_path: Path, tmp_path: Path) -> None:
             assert actor._thread.is_alive(), "the worker died instead of waiting"
             counts: dict[str, int] = {}
             while counts.get("tree", 0) < 20 or counts.get("telemetry", 0) < 20:
-                event = await asyncio.wait_for(actor.events.get(), 10.0)
+                if not actor._thread.is_alive() and actor.events.empty():
+                    raise RuntimeError("worker thread is gone before delivery finished")
+                event = await asyncio.wait_for(actor.events.get(), 5.0)
                 kind = event.to_wire()["type"]
                 counts[kind] = counts.get(kind, 0) + 1
                 assert actor.events.qsize() <= 8, "the bound was exceeded while draining"
@@ -427,7 +456,7 @@ def test_stop_drains_a_full_event_queue(model_path: Path, tmp_path: Path) -> Non
         await _until(actor, lambda e: isinstance(e, NodeEvent))
         for _ in range(12):
             actor.submit(Command("tree"))
-        for _ in range(500):
+        for _ in range(200):
             if actor.events.qsize() == 8:
                 break
             await asyncio.sleep(0.01)
@@ -466,41 +495,125 @@ def test_transition_table(model_path: Path, tmp_path: Path) -> None:
     core.bind_thread()
     try:
         assert core.state == "new"
+        assert core.pause().state == "new"       # no-op in `new`
         with pytest.raises(RuntimeError, match="state 'running'"):
             core.step()
         with pytest.raises(RuntimeError, match="not allowed"):
             core.fork("nope", 1)
         with pytest.raises(KeyError):
-            core.rewind("nope")                 # no nodes yet
+            core.rewind("nope")                  # no nodes yet
+        with pytest.raises(KeyError):
+            core.resume_to("nope")
+        with pytest.raises(RuntimeError, match="paused"):
+            core.resume()
 
         root = core.begin().node
         assert core.state == "running"
         with pytest.raises(RuntimeError, match="begin"):
             core.begin()
+        with pytest.raises(RuntimeError, match="paused"):
+            core.resume()
         child = core.step().node
         assert child["parent_id"] == root["node_id"]
         core.step()                              # max_tokens=3 reached
         assert core.state == "done" and core.done_reason == "max_tokens"
         with pytest.raises(RuntimeError, match="state 'running'"):
             core.step()
+        assert core.pause().state == "done"      # no-op in `done`
 
         forked = core.fork(root["node_id"], root["candidates"][1]["token_id"])
         assert forked.node["parent_id"] == root["node_id"]     # fork is legal after done
-        state = core.rewind(root["node_id"])
-        assert state.state == "paused"                          # rewind too
+        assert core.rewind(root["node_id"]).state == "paused"  # rewind too
         with pytest.raises(RuntimeError, match="state 'running'"):
-            core.step()                             # step is only legal in running
+            core.step()                             # step only in running
         resumed = core.resume_to(root["node_id"])
-        assert core.state == "running" and resumed.node["parent_id"] == root["node_id"]
+        assert core.state in ("running", "done"), core.state
+        assert resumed.node["parent_id"] == root["node_id"]
 
         core.fail("boom")
         assert core.state == "error" and core.done_reason == "boom"
-        for call in (lambda: core.step(), lambda: core.fork("n", 1),
-                     lambda: core.rewind("n"), lambda: core.resume_to("n")):
-            with pytest.raises(RuntimeError, match="error"):
+        assert core.pause().state == "error"     # no-op in `error`
+        for call in (lambda: core.begin(), lambda: core.step(), lambda: core.resume(),
+                     lambda: core.fork("n", 1), lambda: core.rewind("n"),
+                     lambda: core.resume_to("n")):
+            with pytest.raises(RuntimeError):
                 call()
     finally:
         core.close()
+
+
+def test_resume_to_at_max_tokens_is_done_not_running(model_path: Path,
+                                                    tmp_path: Path) -> None:
+    """A legal resume_to at max_tokens must land in done, not a false 'running'."""
+    core = _core(model_path, tmp_path, max_tokens=3)
+    core.bind_thread()
+    try:
+        root = core.begin().node
+        core.step()
+        core.step()                              # generated 3: done
+        assert core.state == "done"
+        core.rewind(root["node_id"])
+        core.resume_to(root["node_id"])          # legal after done; no more budget
+        assert core.state == "done", core.state
+        assert core.can_step() is False
+    finally:
+        core.close()
+
+    async def scenario() -> None:
+        core2 = _core(model_path, tmp_path, max_tokens=3)
+        actor = EngineActor(core2, asyncio.get_running_loop())
+        actor.start()
+        try:
+            events: list = []
+            actor.submit(Command("begin"))
+            root = (await _until(actor, lambda e: isinstance(e, NodeEvent)))[-1].node
+            actor.submit(Command("step"))
+            events += await _until(actor, lambda e: isinstance(e, NodeEvent))
+            actor.submit(Command("step"))            # generated 3: max_tokens
+            events += await _until(actor, lambda e: isinstance(e, DoneEvent))
+            assert sum(isinstance(e, DoneEvent) for e in events) == 1
+            actor.submit(Command("rewind", node_id=root["node_id"]))
+            events += await _until(actor, lambda e: isinstance(e, StateEvent))
+            actor.submit(Command("resume_to", node_id=root["node_id"]))
+            events += await _until(actor, lambda e: isinstance(e, NodeEvent))
+            actor.submit(Command("start"))
+            events += await _until(
+                actor, lambda e: isinstance(e, StateEvent) and e.state == "done")
+            print(f"\nresume-at-max events: {[type(e).__name__ for e in events]}")
+            assert core2.state == "done"
+            assert sum(isinstance(e, DoneEvent) for e in events) == 1
+            assert not [e for e in events if isinstance(e, ErrorEvent)]
+        finally:
+            actor.stop()
+
+    _run(scenario)
+
+
+def test_state_error_is_not_fatal(model_path: Path, tmp_path: Path) -> None:
+    """Stepping a paused session is a caller error, not a fatal decode failure."""
+    async def scenario() -> None:
+        core = _core(model_path, tmp_path, max_tokens=5)
+        actor = EngineActor(core, asyncio.get_running_loop())
+        actor.start()
+        try:
+            actor.submit(Command("begin"))
+            await _until(actor, lambda e: isinstance(e, NodeEvent))
+            actor.submit(Command("pause"))
+            await _until(actor, lambda e: isinstance(e, StateEvent) and e.state == "paused")
+            actor.submit(Command("step"))
+            error = (await _until(actor, lambda e: isinstance(e, ErrorEvent)))[-1]
+            assert "'paused'" in error.message, error.message
+            assert core.state == "paused", "a caller error changed the session state"
+
+            actor.submit(Command("start"))       # still usable
+            events = await _until(actor, lambda e: isinstance(e, DoneEvent))
+            assert events[-1].reason == "max_tokens"
+            assert core.state == "done"
+            assert not [e for e in events if isinstance(e, ErrorEvent)]
+        finally:
+            actor.stop()
+
+    _run(scenario)
 
 
 def test_start_rejects_a_prebound_core(model_path: Path, tmp_path: Path) -> None:
@@ -512,6 +625,9 @@ def test_start_rejects_a_prebound_core(model_path: Path, tmp_path: Path) -> None
         with pytest.raises(RuntimeError, match="bound or closed"):
             actor.start()
         assert actor._thread is None
+        # the actor did not bind it, so it did not close it: the caller still owns it
+        assert core.state == "new"
+        core.begin()                            # open and usable on this thread
     finally:
         loop.close()
         core.close()

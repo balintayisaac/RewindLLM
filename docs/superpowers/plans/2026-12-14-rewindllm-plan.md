@@ -288,43 +288,52 @@ Blob ids must identify cells, not just a location: `blob_id` keys on `(seq_id, e
 
 **Files:** Create `tests/test_determinism.py`
 
-**Interfaces:** Consumes everything above.
+**Interfaces:**
+- Consumes `Tracer.prefill(seq_id, tokens)`, `Tracer.append(seq_id, token_id)`, `Tracer.resume_at(seq_id, blob_id, forced_token_id, rng_state)`, `Tracer.last_logits()`, `KVManager.snapshot(seq_id)` / `restore_by_id(seq_id, blob_id)` / `tail(seq_id)`, `RngState`.
+- Produces: no new library code. **Gate 1 needs no new API** — `resume_at` already restores, decodes the forced token and draws, so a replay is expressible today. If an implementer feels it needs `sample_from_logits`, that is a sign the replay was written wrong: the row is `Tracer.last_logits()` after the restore step.
 
 - [ ] **Step 1: Write the gate test**
 
+The gate has two halves, because the spec asks for two different proofs. Token equality alone can hide a KV bug (a wrong cache usually still samples the same near-argmax token at 0.8 temperature); logit equality alone does not prove the *branch* replays. Assert both.
+
 ```python
 PROMPT = "<|im_start|>user\nExplain KV cache briefly.<|im_end|>\n<|im_start|>assistant\n"
+N_TOKENS, SNAPSHOT_AT = 50, 20
 
-def test_replay_is_bit_identical(tracer, kv, ctx, prompt_ids):
-    cfg = SamplerConfig(temperature=0.0, seed=1234)      # greedy: the strictest replay test
-    tracer.set_config(cfg)
-    base = len(prompt_ids)
-    r = tracer.prefill(prompt_ids, seq_id=0)
-    toks = [r.token_id]; logits_at_20 = None
-    for step in range(1, 50):
-        if step == 20:
-            logits_at_20 = r.logits.copy()
-            blob = kv.snapshot(0, upto_pos=base + 19)
-        r = tracer.append(0, r.token_id, r.pos)
-        toks.append(r.token_id)
-
-    t0 = time.perf_counter()
-    logits2 = kv.resume(0, blob, last_token=toks[19], last_pos=base + 19)
-    resume_ms = (time.perf_counter() - t0) * 1000
-
-    assert np.array_equal(logits2, logits_at_20)          # bit-exact KV restore
-    assert resume_ms < 15.0                              # spec's restore budget
-    replayed = []
-    r2 = tracer.sample_from_logits(logits2, pos=base + 20)
-    for _ in range(30):
-        replayed.append(r2.token_id)
-        r2 = tracer.append(0, r2.token_id, r2.pos)
-    assert replayed == toks[20:50]                       # 100% token match
+@pytest.mark.parametrize("cfg", [SamplerConfig(temperature=0.0),
+                                 SamplerConfig(temperature=0.8, top_k=40, top_p=0.95,
+                                               min_p=0.05, seed=1234)])
+def test_replay_is_bit_identical(tracer, kv, prompt_ids, cfg):
+    tracer.set_config(cfg, reseed=True)
+    results = [tracer.prefill(0, prompt_ids)]
+    for _ in range(N_TOKENS - 1):
+        results.append(tracer.append(0, results[-1].token_id))
+    # snapshot taken mid-run in the loop below, not after it
 ```
 
-- [ ] **Step 2: Run** — `uv run pytest tests/test_determinism.py -v`. Expect FAIL until `Tracer.sample_from_logits(logits, pos)` exists (a small addition to Task 4: samples from a provided row without decoding).
-- [ ] **Step 3: Add `sample_from_logits` to `Tracer`** and make the test pass.
-- [ ] **Step 4: Run** — PASS. Expect `resume_ms` ≈ 50 ms total at this box, of which the KV portion is ≈0.15 ms; print both by timing `kv.restore` separately inside the test and annotating with `-s`.
+Concretely, the test must do a **single** pass that snapshots at `SNAPSHOT_AT` and keeps going, then rewinds:
+
+1. `prefill` → `results[0]` (pos `base`), `toks = [results[0].token_id]`.
+2. For `i` in `1..N_TOKENS-1`: before appending, if `i == SNAPSHOT_AT` then `blob = kv.snapshot(0)` and `row_at_snapshot = kv.last_logits().copy()` (the row that samples `toks[SNAPSHOT_AT]`). Append; record.
+3. After the loop: `assert blob.n_tokens == base + SNAPSHOT_AT`, `assert kv.tail(0) == base + N_TOKENS - 1`.
+4. `t0 = perf_counter(); kv.restore_by_id(0, blob.blob_id); kv_ms = ...` — assert `kv_ms < 15.0` and print `kv_ms` beside `resume_ms`.
+5. `replay = tracer.resume_at(0, blob.blob_id, results[SNAPSHOT_AT].token_id, results[SNAPSHOT_AT].rng_state)`; then continue appending to `N_TOKENS`.
+6. `assert replay.token_id == results[SNAPSHOT_AT + 1].token_id`, `assert replay.rng_state == results[SNAPSHOT_AT + 1].rng_state`, and `np.array_equal(tracer.last_logits(), row_after_snapshot)` where `row_after_snapshot` was captured as `results[SNAPSHOT_AT + 1]`'s row during the original pass — i.e. assert **`np.count_nonzero(a != b) == 0`**, printed explicitly so a near-miss is visible.
+7. `assert replayed == toks[SNAPSHOT_AT + 1:]` — 100% token identity for the remaining ~29 steps.
+
+- [ ] **Step 2: Run** — `pytest tests/test_determinism.py -v -s`. Expect FAIL only for wiring mistakes at first; the gate is expected to pass, since a reviewer's independent probe already passed it at 30 and 100 tokens (design §9). If it fails, the test is wrong before the engine is — say so in the report rather than changing `engine/`.
+
+- [ ] **Step 3: Add the three tests that make the gate non-vacuous**
+
+```python
+def test_gate_would_catch_a_lost_kv()        # sep_rm(0,0) before restore -> replay diverges
+def test_sibling_branch_from_same_blob_differs()   # same blob, different forced token -> differs
+def test_interval_snapshot_does_not_disturb_a_live_sequence()  # snapshot seq 0 while seq 1 advances
+```
+`test_gate_would_catch_a_lost_kv` must perform the wipe between the two passes and assert the replay **does not** match — proving the assertions can fail on this machine. Keep it in the suite; a gate that cannot fail is decoration.
+
+- [ ] **Step 4: Run** — PASS. Report `kv_ms` and `resume_ms` from your own run, and note the machine load (the rebuild measured 39–221 ms across runs, so a number without a load note is not comparable).
+
 - [ ] **Step 5: Commit** — `test(engine): gate 1 — bit-exact replay after KV restore`.
 
 ---
@@ -334,27 +343,55 @@ def test_replay_is_bit_identical(tracer, kv, ctx, prompt_ids):
 **Files:** Create `engine/tree.py`, `tests/test_tree.py`
 
 **Interfaces:**
+- Consumes `StepResult`, `RngState`, `SamplerConfig`, `KVManager`, `Tracer`.
 - Produces:
-  ```python
-  @dataclass
-  class TokenNode:  # exactly the fields in the design doc §5, plus `pos: int` (absolute KV position)
-  class SessionTree:
-      __init__(session_id: str, prompt_tokens: list[int])
-      add_root_children() -> None
-      add_node(parent_id, step, result: StepResult, cfg, blob_id: str|None, seq_id: int|None) -> str
-      fork_branch(node_id: str, token_id: int, cfg: SamplerConfig) -> str   # returns new child node id path root
-      rewind_to(node_id: str) -> list[TokenNode]                            # sets active_node_id, returns full path
-      path_to(node_id: str) -> list[TokenNode]
-      children(node_id: str) -> list[str]
-      to_wire() -> dict
-  ```
-- Consumes `StepResult`, `SamplerConfig`.
 
-- [ ] **Step 1: Failing tests** — `test_path_to_root`, `test_fork_creates_sibling` (fork at node with existing child → two children under the same parent), `test_rewind_sets_active`, `test_to_wire_shape` (nodes/edges/active_node_id/seq_map keys; edges sorted), `test_duplicate_token_fork_distinct_nodes`.
-- [ ] **Step 2: Run** — FAIL.
-- [ ] **Step 3: Implement** with ids `n0001…` (zero-padded, monotonic), `children` dict insertion-ordered, `to_wire()` returning JSON-safe primitives only (`bytes` → `base64`, `np` arrays never included).
+```python
+@dataclass(frozen=True)
+class TokenNode:
+    node_id: str
+    parent_id: str | None
+    step_index: int          # 0-based WITHIN its branch: always parent.step_index + 1
+    pos: int                 # absolute KV position of this token
+    token_id: int
+    token_text: str
+    token_bytes: bytes
+    logit: float; prob: float; logprob: float
+    candidates: tuple[Candidate, ...]
+    entropy: float
+    rng_state: RngState
+    cfg: SamplerConfig
+    kv_blob_id: str | None   # None == no durable KV (never snapshotted, or evicted)
+    created_ms: float
+
+class SessionTree:                       # PURE DATA: no engine handle, no Context, no KVManager
+    __init__(session_id: str, prompt_tokens: list[int])
+    add_node(parent_id: str | None, result: StepResult, blob_id: str | None) -> TokenNode
+    get(node_id: str) -> TokenNode
+    path_to(node_id: str) -> list[TokenNode]
+    children(node_id: str) -> list[str]
+    active() -> TokenNode | None; set_active(node_id: str) -> None
+    to_wire() -> dict
+    __len__() -> int
+
+def fork_branch(tree: SessionTree, kv: KVManager, tracer: Tracer, seq_id: int,
+                node_id: str, forced_token_id: int,
+                cfg: SamplerConfig | None = None) -> TokenNode
+```
+
+- **Why `fork_branch` is a function and not a method.** The tree must stay a pure data structure so its tests need no model, and so no live engine object is reachable from it (the lesson of design §7.7). The fork is explicit about its three dependencies at the call site: restore `node.kv_blob_id` via `tracer.resume_at(seq_id, ...)` with the node's `rng_state`, then record the result under `node_id` as parent. `step_index` is derived (`parent.step_index + 1`), never passed: the tracer no longer owns an ordinal because it cannot know it after a resume.
+
+- [ ] **Step 1: Failing tests** — `test_path_to_root` (root → child → grandchild, `step_index` 0/1/2), `test_two_children_of_one_parent` (both `step_index == parent.step_index + 1`, different token ids, no shared state), `test_fork_from_same_node_is_not_a_cycle`, `test_to_wire_shape` (keys `session_id`, `prompt_tokens`, `nodes`, `edges`, `active_node_id`; every value JSON-serialisable: `token_bytes` base64, `candidates` as dicts, **no ndarray and no `KVBlob` anywhere**), `test_ids_are_monotonic_and_never_reused`, `test_node_is_frozen` (`FrozenInstanceError` on assignment), `test_step_index_derived_from_parent`, `test_kv_blob_id_none_is_allowed_and_survives_wire`.
+
+- [ ] **Step 2: Run** — FAIL (`ModuleNotFoundError`).
+
+- [ ] **Step 3: Implement** the tree as above; ids `n0001…` zero-padded monotonic; `children` insertion-ordered; `to_wire()` emits primitives only.
+
 - [ ] **Step 4: Run** — PASS.
-- [ ] **Step 5: Commit** — `feat(engine): session tree with fork and rewind`.
+
+- [ ] **Step 5: Add the fork function and its model-backed tests** in `tests/test_tree_fork.py` — `test_fork_restores_parent_and_creates_child` (child token is the forced one, `pos == parent.pos + 1`, parent bytes unchanged), `test_fork_with_evicted_blob_raises_blob_gone` (drop the blob, then fork → `BlobGone`, tree unchanged), `test_fork_needs_a_fresh_lease` (occupied destination → `ValueError`, tree unchanged). Run, PASS, then commit.
+
+- [ ] **Step 6: Commit** — `feat(engine): session tree with derived step ordinals and explicit fork`.
 
 ---
 

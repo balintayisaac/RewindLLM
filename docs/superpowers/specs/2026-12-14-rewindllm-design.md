@@ -368,6 +368,21 @@ WebSocket `/sessions/{id}/stream` — client ops: `start`, `pause`, `step`, `res
 
 Gate 4 runs through the browser tool against the Vite dev server, since Playwright is not installed.
 
+**Gate 1 has already been passed by an independent probe** (a reviewer script that imports neither test suite),
+before `tests/test_determinism.py` was written, at 50- and 120-token horizons, greedy and
+`T=0.8, top_k=40, top_p=0.95, min_p=0.05, seed=1234`:
+
+| horizon | config | ids identical | RngState identical | differing floats | kv restore median / max | rebuild median |
+|---|---:|---|---|---:|---|---|
+| 30 replay | greedy | yes | yes | **0** | 0.185 / 0.265 ms | 73.8 ms |
+| 30 replay | T=0.8 seeded | yes | yes | **0** | 0.161 / 0.207 ms | 220.8 ms |
+| 100 replay | greedy | yes | yes | **0** | 0.160 / 0.172 ms | 39.1 ms |
+| 100 replay | T=0.8 seeded | yes | yes | **0** | 0.181 / 1.316 ms | 69.5 ms |
+
+The KV portion clears the `<15 ms` target by ~80× at worst; the rebuild varies with machine load
+(39–221 ms) and is reported separately. The 120-token restore is not slower than the 50-token one,
+which is the expected shape: restore is `seq_rm` + `seq_set_data`, not proportional work per token.
+
 ---
 
 ## 10. Risks

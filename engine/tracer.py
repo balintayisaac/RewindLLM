@@ -157,18 +157,25 @@ class Tracer:
 
     def resume_at(self, seq_id: int, blob_id: str, forced_token_id: int,
                   rng_state: RngState) -> StepResult:
-        """Fork primitive: restore a node's cells, force its token, replay its draw.
+        """Node primitive: put a node's cells at ``seq_id``, force its token, replay.
+
+        Same sequence rewinds in place; a different sequence is a fork and
+        therefore needs a fresh lease (an occupied destination raises
+        ``ValueError`` before any C call, so the other branch is untouched).
 
         ``forced_token_id`` is the token that was decoded at the snapshot's
         ``upto_pos + 1``; ``rng_state`` is the parent's post-draw state. Drawing
         from that state then reproduces the sibling branch exactly.
         """
-        try:
-            self._kv.restore_by_id(seq_id, blob_id)
-        except KeyError as exc:
+        blob = self._kv.get(blob_id)
+        if blob is None:
             raise BlobGone(
                 f"blob {blob_id} is gone from the manager: cannot resume seq {seq_id}; "
-                "recompute it or fork from an older node") from exc
+                "recompute it or fork from an older node")
+        if blob.seq_id == int(seq_id):
+            self._kv.restore_by_id(seq_id, blob_id)
+        else:
+            self._kv.fork_from_blob(seq_id, blob)
         tail = self._kv.tail(seq_id)
         pos = tail + 1
         self._kv.decode(seq_id, [int(forced_token_id)], pos)

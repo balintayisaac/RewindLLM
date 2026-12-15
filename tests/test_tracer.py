@@ -71,6 +71,21 @@ def prompt_ids(model: Model) -> list[int]:
     return ids
 
 
+def _watch_calls(kv: KVManager, monkeypatch) -> list[str]:
+    """Record every manager->context C-call wrapper that actually runs."""
+    log: list[str] = []
+    ctx = kv._ctx
+    for name in ("seq_rm", "seq_set_data", "seq_cp", "decode"):
+        original = getattr(ctx, name)
+
+        def wrapper(*args, _name=name, _orig=original, **kwargs):
+            log.append(_name)
+            return _orig(*args, **kwargs)
+
+        monkeypatch.setattr(ctx, name, wrapper)
+    return log
+
+
 def _run(tracer: Tracer, seq: int, prompt: list[int], steps: int) -> list[StepResult]:
     results = [tracer.prefill(seq, prompt)]
     for _ in range(steps - 1):
@@ -214,7 +229,7 @@ def test_seeded_sampling_reproducible(kv: KVManager, model: Model,
 
 
 def test_resume_reproduces_continuation(kv: KVManager, model: Model,
-                                        prompt_ids: list[int]) -> None:
+                                        prompt_ids: list[int], monkeypatch) -> None:
     tracer = Tracer(kv, model, SEEDED)
     results = [tracer.prefill(0, prompt_ids)]
     blob = None
@@ -224,8 +239,17 @@ def test_resume_reproduces_continuation(kv: KVManager, model: Model,
             blob = kv.snapshot(0)
     assert blob is not None
     step4 = results[4]
+    forks: list[int] = []
+    real_fork = kv.fork_from_blob
+
+    def counting_fork(dst_seq: int, blob_arg) -> None:
+        forks.append(dst_seq)
+        real_fork(dst_seq, blob_arg)
+
+    monkeypatch.setattr(kv, "fork_from_blob", counting_fork)
     forked = Tracer(kv, model, SEEDED)
     branch = forked.resume_at(0, blob.blob_id, step4.token_id, step4.rng_state)
+    assert forks == [], "a same-sequence rewind must not fork"
     assert branch.token_id == results[5].token_id, \
         "the parent's post-draw state did not replay the sibling draw"
     replayed = [branch.token_id]
@@ -233,6 +257,78 @@ def test_resume_reproduces_continuation(kv: KVManager, model: Model,
         replayed.append(forked.append(0, replayed[-1]).token_id)
     assert replayed == [r.token_id for r in results[5:]], \
         (replayed, [r.token_id for r in results[5:]])
+
+
+def test_resume_at_rejects_cross_branch_into_occupied_seq(
+        ctx: Context, kv: KVManager, model: Model, prompt_ids: list[int],
+        monkeypatch) -> None:
+    """Restoring another branch's blob into an occupied sequence must refuse."""
+    source = Tracer(kv, model, SEEDED)
+    source_results = [source.prefill(0, prompt_ids)]
+    for _ in range(20):
+        source_results.append(source.append(0, source_results[-1].token_id))
+    blob0 = kv.snapshot(0)
+
+    other = Tracer(kv, model, SEEDED)
+    occupied = [other.prefill(1, prompt_ids)]
+    for _ in range(10):
+        occupied.append(other.append(1, occupied[-1].token_id))
+
+    before = ctx.seq_get_data(1)
+    tail_before = kv.tail(1)
+    calls = _watch_calls(kv, monkeypatch)
+    step10 = source_results[10]
+    with pytest.raises(ValueError, match="fresh lease"):
+        Tracer(kv, model, SEEDED).resume_at(
+            1, blob0.blob_id, step10.token_id, step10.rng_state)
+    assert calls == [], f"the refused resume reached the context: {calls}"
+    assert ctx.seq_get_data(1) == before, "the occupied branch was overwritten"
+    assert kv.tail(1) == tail_before
+
+
+def test_resume_at_forks_into_fresh_lease(ctx: Context, model: Model,
+                                          prompt_ids: list[int], tmp_path: Path,
+                                          monkeypatch) -> None:
+    """A different sequence is a fork: a fresh lease gets the cells, the source stays."""
+    from engine.kv_manager import SeqPool
+
+    pool = SeqPool(ctx.n_seq_max, ctx)
+    kv = KVManager(ctx, pool=pool, spill_dir=tmp_path / "fork")
+    try:
+        src = pool.acquire()
+        tracer = Tracer(kv, model, SEEDED)
+        results = [tracer.prefill(src, prompt_ids)]
+        blob = None
+        for _ in range(7):
+            results.append(tracer.append(src, results[-1].token_id))
+            if len(results) == 5:
+                blob = kv.snapshot(src)
+        assert blob is not None and blob.seq_id == src
+        step4 = results[4]
+        source_before = ctx.seq_get_data(src)
+        tail_before = kv.tail(src)
+        forks: list[int] = []
+        real_fork = kv.fork_from_blob
+
+        def counting_fork(dst_seq: int, blob_arg) -> None:
+            forks.append(dst_seq)
+            real_fork(dst_seq, blob_arg)
+
+        monkeypatch.setattr(kv, "fork_from_blob", counting_fork)
+        fresh = pool.acquire()
+        assert kv.tail(fresh) is None
+        forked = Tracer(kv, model, SEEDED)
+        branch = forked.resume_at(fresh, blob.blob_id, step4.token_id, step4.rng_state)
+        assert forks == [fresh], "a cross-sequence resume must go through fork_from_blob"
+        assert branch.token_id == results[5].token_id
+        replayed = [branch.token_id]
+        for _ in range(len(results) - 6):
+            replayed.append(forked.append(fresh, replayed[-1]).token_id)
+        assert replayed == [r.token_id for r in results[5:]]
+        assert ctx.seq_get_data(src) == source_before, "the source branch was touched"
+        assert kv.tail(src) == tail_before
+    finally:
+        kv.close()
 
 
 def test_blob_gone_raises(kv: KVManager, model: Model, prompt_ids: list[int]) -> None:

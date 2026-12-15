@@ -16,12 +16,14 @@ actor's pause needs) and ``done_reason`` (the actor has to say *why* it stopped)
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import queue
 import sqlite3
+import time
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -38,27 +40,30 @@ State = Literal["new", "running", "paused", "done", "error"]
 @dataclass(frozen=True)
 class NodeEvent:
     node: dict
+    seq: int = 0
 
     def to_wire(self) -> dict:
-        return {"type": "node", "node": self.node}
+        return {"type": "node", "node": self.node, "seq": self.seq}
 
 
 @dataclass(frozen=True)
 class StateEvent:
     state: str
     active_node_id: str | None
+    seq: int = 0
 
     def to_wire(self) -> dict:
         return {"type": "state", "state": self.state,
-                "active_node_id": self.active_node_id}
+                "active_node_id": self.active_node_id, "seq": self.seq}
 
 
 @dataclass(frozen=True)
 class TreeEvent:
     tree: dict
+    seq: int = 0
 
     def to_wire(self) -> dict:
-        return {"type": "tree", "tree": self.tree}
+        return {"type": "tree", "tree": self.tree, "seq": self.seq}
 
 
 @dataclass(frozen=True)
@@ -67,38 +72,44 @@ class TelemetryEvent:
     kv_live_bytes: int
     kv_disk_bytes: int
     snapshot_count: int
+    seq: int = 0
 
     def to_wire(self) -> dict:
         return {"type": "telemetry", "rss_bytes": self.rss_bytes,
                 "kv_live_bytes": self.kv_live_bytes,
                 "kv_disk_bytes": self.kv_disk_bytes,
-                "snapshot_count": self.snapshot_count}
+                "snapshot_count": self.snapshot_count, "seq": self.seq}
 
 
 @dataclass(frozen=True)
 class ErrorEvent:
     message: str
     kind: str
+    seq: int = 0
 
     def to_wire(self) -> dict:
-        return {"type": "error", "message": self.message, "kind": self.kind}
+        return {"type": "error", "message": self.message, "kind": self.kind,
+                "seq": self.seq}
 
 
 @dataclass(frozen=True)
 class DoneEvent:
     reason: str
+    seq: int = 0
 
     def to_wire(self) -> dict:
-        return {"type": "done", "reason": self.reason}
+        return {"type": "done", "reason": self.reason, "seq": self.seq}
 
 
 @dataclass(frozen=True)
 class ExportEvent:
     path: str
     format: str
+    seq: int = 0
 
     def to_wire(self) -> dict:
-        return {"type": "export", "path": self.path, "format": self.format}
+        return {"type": "export", "path": self.path, "format": self.format,
+                "seq": self.seq}
 
 
 AnyEvent = (NodeEvent | StateEvent | TreeEvent | TelemetryEvent | ErrorEvent
@@ -135,7 +146,18 @@ def _vm_rss() -> int:
 
 
 class SessionCore:
-    """Owns one session's engine objects; only its bound thread may call it."""
+    """Owns one session's engine objects; only its bound thread may call it.
+
+    State transitions (``done`` means *generation finished*, not *session closed*):
+
+    | from / call    | begin | step | start | pause | fork/rewind/swap/resume_to | close |
+    |----------------|-------|------|-------|-------|----------------------------|-------|
+    | new            | ok    | no   | no    | -     | no (no nodes yet)          | yes   |
+    | running        | no    | ok   | ok    | ok    | ok                         | yes   |
+    | paused         | no    | no   | resume| ok    | ok                         | yes   |
+    | done           | no    | no   | -     | -     | ok (inspect and fork)      | yes   |
+    | error          | no    | no   | no    | no    | no                         | yes   |
+    """
 
     def __init__(self, cfg: SessionConfig, prompt_tokens: list[int],
                  sampler: SamplerConfig) -> None:
@@ -258,12 +280,18 @@ class SessionCore:
             raise RuntimeError(f"resume() requires state 'paused', got {self._state!r}")
         self._state = "running"
 
+    def fail(self, reason: str) -> None:
+        """Mark the session unusable after an unrecoverable engine failure."""
+        self._require_owner_thread()
+        self._state = "error"
+        self._done_reason = reason
+
     # -- branches -----------------------------------------------------------
     def fork(self, node_id: str, token_id: int,
              cfg: SamplerConfig | None = None) -> NodeEvent:
         self._require_owner_thread()
-        if self._state not in ("running", "paused"):
-            raise RuntimeError(f"fork() requires a live session, got {self._state!r}")
+        if self._state not in ("running", "paused", "done"):
+            raise RuntimeError(f"fork() is not allowed in state {self._state!r}")
         self._tree.get(node_id)                     # unknown node is a KeyError
         fresh = self._pool.acquire()
         try:
@@ -279,6 +307,8 @@ class SessionCore:
 
     def rewind(self, node_id: str) -> StateEvent:
         self._require_owner_thread()
+        if self._state == "error":
+            raise RuntimeError("rewind() is not allowed in state 'error'")
         self._tree.get(node_id)
         self._tree.set_active(node_id)
         self._state = "paused"
@@ -290,6 +320,8 @@ class SessionCore:
     def resume_to(self, node_id: str) -> NodeEvent:
         """Time travel: put ``node_id``'s cells back and replay exactly one step."""
         self._require_owner_thread()
+        if self._state == "error":
+            raise RuntimeError("resume_to() is not allowed in state 'error'")
         node = self._tree.get(node_id)
         if node.kv_blob_id is None:
             raise BlobGone(f"node {node_id} has no durable KV snapshot (kv_blob_id is None)")
@@ -377,24 +409,47 @@ class SessionCore:
 
 
 class EngineActor:
-    """The only thing allowed to touch a core: one worker thread, frozen commands."""
+    """The only thing allowed to touch a core: one worker thread, frozen commands.
+
+    Queue policy (bounded on both sides, no silent loss):
+
+    * ``events`` is ``asyncio.Queue(maxsize=event_maxsize)``. The worker applies
+      real backpressure: it waits for the consumer before emitting the next event.
+    * ``_commands`` is ``queue.Queue(maxsize=command_maxsize)``. ``submit`` never
+      blocks a caller; it raises ``RuntimeError("command queue is full")``.
+    * ``stop()`` cancels the in-flight put, drains the event queue (counting
+      ``events_discarded``), discards queued commands to make room for the
+      sentinel, and joins. A consumer that died must never hang ``stop()``.
+    * After ``_closed`` is set no new event is emitted. A put already scheduled on
+      the loop may still land just after ``stop()`` returns, so drain once the
+      loop yields if you need a strictly final queue.
+    """
 
     def __init__(self, core: SessionCore, loop: asyncio.AbstractEventLoop,
-                 queue_maxsize: int = 1024) -> None:
+                 event_maxsize: int = 1024, command_maxsize: int = 1024) -> None:
+        if event_maxsize <= 0 or command_maxsize <= 0:
+            raise ValueError("queue bounds must be positive")
         self._core = core
         self._loop = loop
-        self.events: asyncio.Queue = asyncio.Queue()
-        self._commands: queue.Queue = queue.Queue(maxsize=queue_maxsize)
+        self.events: asyncio.Queue = asyncio.Queue(maxsize=event_maxsize)
+        self._commands: queue.Queue = queue.Queue(maxsize=command_maxsize)
         self._pause = threading.Event()
         self._closed = False
         self._thread: threading.Thread | None = None
         self._sentinel = object()
+        self._pending: set[concurrent.futures.Future] = set()
+        self._emit_lock = threading.Lock()      # closes the check-then-create race
+        self._next_seq = 0
+        self.events_discarded = 0
 
     def start(self) -> None:
         if self._closed:
             raise RuntimeError("EngineActor is stopped")
         if self._thread is not None:
             raise RuntimeError("EngineActor already started")
+        if self._core._closed or self._core._owner is not None:
+            raise RuntimeError("SessionCore is already bound or closed: give this actor a "
+                               "fresh core")
         self._thread = threading.Thread(target=self._run, name="rewindllm-actor",
                                         daemon=False)
         self._thread.start()
@@ -406,19 +461,51 @@ class EngineActor:
             self.stop()
             return
         if cmd.op == "pause":
-            self._pause.set()                     # checked between tokens by the loop
-        self._commands.put(cmd)
+            self._pause.set()                     # synchronous with submission
+        elif cmd.op == "start":
+            self._pause.clear()                   # start-after-pause is a resume
+        try:
+            self._commands.put_nowait(cmd)
+        except queue.Full:
+            raise RuntimeError("command queue is full") from None
 
     def stop(self, timeout: float = 10.0) -> None:
         if self._closed:
             return
-        self._closed = True                       # the start loop also checks this
-        self._commands.put(self._sentinel)
+        self._closed = True
+        while True:                               # make room for the sentinel
+            try:
+                self._commands.put_nowait(self._sentinel)
+                break
+            except queue.Full:
+                try:
+                    self._commands.get_nowait()
+                except queue.Empty:
+                    break
         thread = self._thread
-        if thread is not None:
-            thread.join(timeout)
-            if thread.is_alive():
-                raise RuntimeError(f"EngineActor thread did not stop within {timeout}s")
+        if thread is None:
+            self._drain_events()
+            return
+        deadline = time.monotonic() + timeout
+        while thread.is_alive() and time.monotonic() < deadline:
+            with self._emit_lock:                 # cancel a worker blocked on a put
+                pending = list(self._pending)
+            for future in pending:
+                future.cancel()
+            self._drain_events()
+            thread.join(0.002)
+        self._drain_events()
+        if thread.is_alive():
+            raise RuntimeError(f"EngineActor thread did not stop within {timeout}s")
+
+    def _drain_events(self) -> None:
+        """Discard queued events so a dead consumer can never block the worker."""
+        while True:
+            try:
+                self.events.get_nowait()
+                self.events_discarded += 1
+            except asyncio.QueueEmpty:
+                return
 
     # -- worker -------------------------------------------------------------
     def _run(self) -> None:
@@ -439,7 +526,33 @@ class EngineActor:
                 self._emit(ErrorEvent(str(exc), type(exc).__name__))
 
     def _emit(self, event: AnyEvent) -> None:
-        self._loop.call_soon_threadsafe(self.events.put_nowait, event)
+        """Assign the next seq, then block until the consumer has room for it."""
+        with self._emit_lock:
+            if self._closed:
+                return
+            event = replace(event, seq=self._next_seq)
+            self._next_seq += 1
+            future = asyncio.run_coroutine_threadsafe(self.events.put(event), self._loop)
+            self._pending.add(future)
+        try:
+            future.result()
+        except concurrent.futures.CancelledError:
+            pass                                  # stop() cancelled the in-flight event
+        except RuntimeError:
+            pass                                  # the loop is gone; nowhere to deliver
+        finally:
+            with self._emit_lock:
+                self._pending.discard(future)
+
+    def _step_failed(self, exc: Exception) -> None:
+        """``core.step()`` failed while the session was running: unrecoverable."""
+        message, kind = str(exc), type(exc).__name__
+        self._emit(ErrorEvent(message, kind))
+        if self._core.state != "running":
+            return                                # a state error, not a decode failure
+        self._core.fail(message)
+        self._emit(StateEvent(self._core.state, self._core.active_node_id))
+        self._emit(DoneEvent("error"))
 
     def _dispatch(self, cmd: Command) -> None:
         core = self._core
@@ -447,7 +560,12 @@ class EngineActor:
             self._emit(core.begin())
             self._emit(StateEvent(core.state, core.active_node_id))
         elif cmd.op == "step":
-            self._emit(core.step())
+            try:
+                event = core.step()
+            except Exception as exc:              # noqa: BLE001 — from core.step() only
+                self._step_failed(exc)
+                return
+            self._emit(event)
             if core.state != "running":
                 self._emit(StateEvent(core.state, core.active_node_id))
                 if core.state == "done":
@@ -455,9 +573,18 @@ class EngineActor:
         elif cmd.op == "start":
             if core.state == "paused":
                 core.resume()
-            self._pause.clear()
+            if core.state != "running":
+                self._emit(StateEvent(core.state, core.active_node_id))
+                if core.state == "done":
+                    self._emit(DoneEvent(core.done_reason or "done"))
+                return
             while core.can_step() and not self._pause.is_set() and not self._closed:
-                self._emit(core.step())
+                try:
+                    event = core.step()
+                except Exception as exc:          # noqa: BLE001 — from core.step() only
+                    self._step_failed(exc)
+                    return
+                self._emit(event)
             if self._pause.is_set() and core.state == "running":
                 core.pause()
             self._emit(StateEvent(core.state, core.active_node_id))

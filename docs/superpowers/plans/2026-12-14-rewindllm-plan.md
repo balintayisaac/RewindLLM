@@ -399,45 +399,30 @@ def fork_branch(tree: SessionTree, kv: KVManager, tracer: Tracer, seq_id: int,
 
 **Files:** Create `tests/test_forking.py`
 
-**Interfaces:** Consumes `Tracer`, `KVManager`, `SeqPool`, `SessionTree`.
+**Interfaces:**
+- Consumes `Tracer`, `KVManager`, `SeqPool`, `SessionTree`, `fork_branch`, `BlobGone`. No new library code: like Gate 1, this is a test-only gate over the API that exists (`SessionCore` arrives in Task 8, not here).
+- Fixture: `n_ctx=2048, n_seq_max=4` (per-sequence capacity 512), `budget_bytes=512 MiB`, pool of 4. The parent holds lease 0 and the three forks hold 1, 2, 3.
 
-- [ ] **Step 1: Write the gate test**
+- [ ] **Step 1: Write the gate** — generate 10 tokens on seq 0 (prefill + 9 appends) recording every node in the tree; snapshot the node at step 9 (`parent_blob`); capture `parent_row = tracer.last_logits().copy()` and `parent_bytes = ctx.seq_get_data(0)`.
 
 ```python
-def test_three_forks_are_independent(session, tree, kv, pool):
-    # generate 10 tokens on seq 0
-    path = session.run_steps(10)
-    parent_kv = kv.snapshot(0, upto_pos=path[-1].pos)      # node at step 9
-    parent_logits = session.logits_of(path[-1])
-
-    forks = []
-    for cand in path[-1].top_candidates[:3]:
-        seq = pool.acquire()
-        kv.restore(seq, parent_kv)
-        node = session.fork(tree.active_node_id, cand.token_id, seq_id=seq)
-        forks.append(node)
-
-    assert len({f for f in forks}) == 3
-    # 1. parent untouched
-    assert session.logits_of(path[-1]) == parent_logits
-    # 2. three distinct continuations
-    conts = [session.continue_from(f, 5).tokens for f in forks]
-    assert len({tuple(c) for c in conts}) == 3
-    # 3. no KV corruption: re-running the parent continuation reproduces the original
-    assert session.continue_from(path[-1], 5).tokens == session.replay_reference[10:15]
-    # 4. snapshot accounting balances
-    st = kv.stats()
-    assert st.live_bytes < 64 * 2**20 and st.count >= 1
-    # 5. bounded memory across 20 fork/close cycles
-    rss0 = session.rss_bytes()
-    for _ in range(20):
-        s = pool.acquire(); kv.restore(s, parent_kv); pool.release(s)
-    assert session.rss_bytes() - rss0 < 40 * 2**20
+def test_three_forks_are_independent(...):
+    cands = parent_node.candidates[:3]
+    forks = [fork_branch(tree, kv, tracer, pool.acquire(), parent_node.node_id, c.token_id)
+             for c in cands]
 ```
 
-- [ ] **Step 2: Run** — FAIL.
-- [ ] **Step 3: Add the thin orchestration helpers** the test uses (`session.run_steps`, `.logits_of`, `.continue_from`, `.fork`, `.replay_reference`, `.rss_bytes`) to `engine/actor.py`'s synchronous core (**not** the thread yet): a `SessionCore` class that owns model/ctx/kv/tree/pool and exposes those methods. The actor thread in Task 9 is a thin wrapper over `SessionCore`.
-- [ ] **Step 4: Run** — PASS.
+- [ ] **Step 2: Assert, in this order**
+  1. **Independence**: three distinct `node_id`s, three distinct `kv_blob_id`s, `forced_token_id` == the three candidate ids, all three `parent_id == parent_node.node_id`, and `step_index == parent.step_index + 1`.
+  2. **Parent untouched**: `ctx.seq_get_data(0) == parent_bytes` byte-for-byte, `kv.tail(0)` unchanged, and a parent `resume_at` still reproduces `parent_row` bitwise (`count_nonzero == 0`).
+  3. **Three histories**: each branch appends 5 tokens; the three 5-token continuations are pairwise different, and each branch's token sequence (path with `forced_token_id` substituted) matches what was decoded.
+  4. **No cross-contamination**: wipe branch A's lease, `restore_by_id` A's blob, rebuild, and compare logits to A's recorded row (`0` differing) and to B's row (`151936` differing).
+  5. **Repeatability**: orphan a lease (release + re-acquire), fork the same parent with the same forced token and same cfg → identical continuation tokens as the first fork of that candidate.
+  6. **Accounting**: `stats()` conservation `live_bytes + disk_bytes == sum(raw_bytes of every blob the test created)`, `live_bytes <= budget_bytes`, `count` == expected.
+  7. **Bounded memory**: 20 × (acquire → `fork_from_blob` → release) leaves `VmRSS` growth `< 40 MiB` (read `/proc/self/status` before and after, `gc.collect()` between).
+
+- [ ] **Step 3: Run** — FAIL first (no `tests/test_forking.py`).
+- [ ] **Step 4: Run** — PASS. Print the three continuations, the conservation numbers and the RSS delta.
 - [ ] **Step 5: Commit** — `test(engine): gate 2 — three-way KV fork independence`.
 
 ---

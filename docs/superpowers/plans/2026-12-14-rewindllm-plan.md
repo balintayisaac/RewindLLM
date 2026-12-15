@@ -22,6 +22,7 @@
 - **`n_ctx = n_seq_max × max_tokens_per_branch`, always.** A sequence only reaches `n_ctx / n_seq_max` cells (measured: 1024/4 → 256, 2048/8 → 256, 1024/1 → 1024); the cache is partitioned, not shared. The old defaults `n_ctx=1024, n_seq_max=8` gave each branch 128 tokens and failed with a bare `llama_decode -1`. Use `n_ctx=2048, n_seq_max=3` for a 512-token branch cap on this box.
 - Snapshot budget 512 MB, spill dir `.rewind/snapshots`, LZ4 level 1.
 - `n_batch=64`, `n_ubatch=64`, `n_threads=4` are the defaults for this box.
+- **Default `pytest tests/` must stay under ~700 MB peak RSS** so two agents can work on this 2 GB box without manufacturing latency failures. Any test that needs a second 600 MB model loaded while a module fixture's model is alive runs in a child process (`_run_isolated`) whose **exit code and stderr are asserted** — a harness that can swallow a child failure is worse than the memory it saves. Long exact-tail tests (≥1024 tokens) are `@pytest.mark.slow`; `make test-all` runs everything.
 - Zero-Magic: no number reaches the UI that is not computed in the engine and carried on the wire.
 
 ## Review Focus

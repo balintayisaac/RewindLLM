@@ -416,6 +416,7 @@ class Context:
             raise ValueError(f"invalid batch sizes: n_batch={n_batch} n_ubatch={n_ubatch}")
         self._model, self._n_batch = model, int(n_batch)   # keeps model + vocab alive
         self._n_ctx, self._n_seq_max = int(n_ctx), int(n_seq_max)
+        self._n_ubatch, self._n_threads = int(n_ubatch), int(n_threads)
         self._n_vocab = model.vocab.n_tokens
         self._ctx = self._mem = self._batch = None
         self._has_logits = False
@@ -454,8 +455,20 @@ class Context:
         return self._n_ctx
 
     @property
+    def n_batch(self) -> int:
+        return self._n_batch
+
+    @property
     def n_seq_max(self) -> int:
         return self._n_seq_max
+
+    @property
+    def n_ubatch(self) -> int:
+        return self._n_ubatch
+
+    @property
+    def n_threads(self) -> int:
+        return self._n_threads
 
     def decode(self, tokens: Sequence[int], pos0: int, seq_id: int,
                logits_last: bool = True) -> None:

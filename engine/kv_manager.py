@@ -25,7 +25,8 @@ Only operations whose effect on cells this class can model are exposed:
 ``decode`` must append at the live tail, ``seq_rm`` truncates a suffix,
 ``seq_cp`` copies a full buffer (b6500 aborts on a partial copy), and an
 old-epoch blob cannot be restored into a re-acquired lease (use
-``fork_from_blob``). The context itself is not reachable for mutation.
+``fork_from_blob``). The context itself is never returned: ``telemetry()`` gives
+frozen scalars and ``last_logits()`` is the only row accessor.
 """
 from __future__ import annotations
 
@@ -54,28 +55,49 @@ RAM_FRACTION = 0.35
 PER_CELL_OVERHEAD_BYTES = 12     # measured metadata per cell inside a state blob
 
 
-@dataclass
+@dataclass(frozen=True)
 class KVBlob:
-    """One sequence state. ``data`` is **raw** bytes; ``None`` means disk-only.
+    """Immutable identity and measurements of one sequence state.
 
-    ``snapshot_ms`` is how long the snapshot took, in milliseconds (a cost, not a
-    wall-clock time: ``TokenNode.created_ms`` is the timestamp and the two names
-    must not be confused).
+    Storage (raw bytes, spill path, pin count, LRU stamp) lives in the manager's
+    private ``_Entry``; a caller holding a ``KVBlob`` therefore cannot forge its
+    geometry. ``snapshot_ms`` is how long the snapshot took, in milliseconds — a
+    cost, not a wall-clock time (``TokenNode.created_ms`` is the timestamp and the
+    two names must not be confused).
     """
 
     blob_id: str
     seq_id: int
+    epoch: int
+    revision: int
     upto_pos: int
+    n_tokens: int
     raw_bytes: int
+    fingerprint: str
+    snapshot_ms: float = 0.0
+
+
+@dataclass
+class _Entry:
+    """Mutable storage for a blob identity, owned by the manager and never exposed."""
+
     data: bytes | None
     disk_path: Path | None
     pins: int = 0
     last_used: float = 0.0
-    epoch: int = 0
-    revision: int = 0
-    fingerprint: str = ""
-    n_tokens: int = 0
-    snapshot_ms: float = 0.0
+
+
+@dataclass(frozen=True)
+class ContextTelemetry:
+    """Frozen scalars about the context — there is no path back to the live object."""
+
+    n_ctx: int
+    n_batch: int
+    n_ubatch: int
+    n_seq_max: int
+    n_threads: int
+    kv_bytes_total: int
+    model_desc: str
 
 
 @dataclass
@@ -251,7 +273,8 @@ class KVManager:
         self._spill_dir = Path(spill_dir)
         self._fingerprint = fingerprint or context_fingerprint(ctx)
         self._bytes_per_token = int(bytes_per_token) if bytes_per_token else None
-        self._blobs: OrderedDict[str, KVBlob] = OrderedDict()
+        self._blobs: OrderedDict[str, KVBlob] = OrderedDict()   # identity + LRU order
+        self._entries: dict[str, _Entry] = {}                   # storage, keyed alike
         self._revision: dict[int, int] = {}
         self._tail: dict[int, int | None] = {}
         self._epoch_seen: dict[int, int] = {}
@@ -265,14 +288,25 @@ class KVManager:
         """The last decoded row (a copy); the tracer uses this, not the context."""
         return self._ctx.last_logits()
 
-    def ctx_view(self) -> Context:
-        """Telemetry-only view of the context (sizes, RSS, logit buffers).
+    def _bpt(self) -> int:
+        """Measured bytes/token when the session supplied it, else the arithmetic one."""
+        if self._bytes_per_token is not None:
+            return self._bytes_per_token
+        m = self._ctx.model
+        return predict_kv_bytes_per_token(m.n_layer, m.n_head_kv, m.head_dim)
 
-        Mutating through it bypasses the manager: cells change behind its back,
-        ``revision``/``tail`` go stale and every blob id is invalidated. There is
-        no supported reason to call it outside telemetry.
+    def telemetry(self) -> ContextTelemetry:
+        """Frozen scalars about the context; there is no live object to mutate.
+
+        ``kv_bytes_total`` is ``bytes_per_token * n_ctx``: b6500 partitions the
+        cells across sequences (one sequence's capacity is ``n_ctx // n_seq_max``)
+        but the cache itself is allocated for ``n_ctx`` cells in total.
         """
-        return self._ctx
+        ctx = self._ctx
+        return ContextTelemetry(
+            n_ctx=ctx.n_ctx, n_batch=ctx.n_batch, n_ubatch=ctx.n_ubatch,
+            n_seq_max=ctx.n_seq_max, n_threads=ctx.n_threads,
+            kv_bytes_total=self._bpt() * ctx.n_ctx, model_desc=ctx.model.desc)
 
     def _sync(self, seq_id: int) -> None:
         """Reconcile with the pool: a new epoch means release wiped the cells."""
@@ -335,6 +369,12 @@ class KVManager:
         range cannot be requested (and the destination becomes an exact copy)."""
         self._sync(src)
         self._sync(dst)
+        if self._pool is not None:
+            dead = sorted({int(src), int(dst)} - set(self._pool.live()))
+            if dead:
+                raise ValueError(
+                    f"seq_cp needs live leases, but seq(s) {dead} are not leased: call "
+                    "pool.acquire() first")
         self._ctx.seq_cp(src, dst)
         self._bump(src)
         self._bump(dst)
@@ -361,7 +401,7 @@ class KVManager:
         existing = self._blobs.get(blob_id)
         if existing is not None:      # exact (seq, epoch, revision, pos): same cells
             self._hits += 1
-            existing.last_used = time.monotonic()
+            self._entries[blob_id].last_used = time.monotonic()
             self._blobs.move_to_end(blob_id)
             return existing
         raw = self._ctx.seq_get_data(seq_id)
@@ -370,12 +410,13 @@ class KVManager:
             raise RuntimeError(
                 f"seq {seq_id} produced {len(raw)} B for {n_tokens} tokens — the live "
                 "tail says there should be cells here")
-        blob = KVBlob(blob_id=blob_id, seq_id=int(seq_id),
-                      upto_pos=int(upto_pos), raw_bytes=len(raw), data=raw, disk_path=None,
-                      pins=0, last_used=time.monotonic(), epoch=epoch, revision=revision,
-                      fingerprint=self._fingerprint, n_tokens=n_tokens,
+        blob = KVBlob(blob_id=blob_id, seq_id=int(seq_id), epoch=epoch, revision=revision,
+                      upto_pos=int(upto_pos), n_tokens=n_tokens, raw_bytes=len(raw),
+                      fingerprint=self._fingerprint,
                       snapshot_ms=(time.perf_counter() - t0) * 1e3)
-        self._blobs[blob.blob_id] = blob
+        self._blobs[blob_id] = blob
+        self._entries[blob_id] = _Entry(data=raw, disk_path=None, pins=0,
+                                        last_used=time.monotonic())
         self.enforce_budget()
         return blob
 
@@ -387,16 +428,14 @@ class KVManager:
         self._check_blob(blob)
         self._check_epoch(blob, seq_id)
         data = self._materialise(blob)
-        if len(data) != blob.raw_bytes:
-            raise RuntimeError(f"blob {blob.blob_id} is truncated: {len(data):,} B of "
-                               f"{blob.raw_bytes:,} B — refusing to restore")
+        self._check_data(blob, data, "restore")
         t0 = time.perf_counter()
         self._ctx.seq_rm(seq_id, blob.upto_pos + 1, -1)
         self._ctx.seq_set_data(data, seq_id)
         elapsed = time.perf_counter() - t0
         self._bump(seq_id)
         self._tail[int(seq_id)] = blob.upto_pos
-        blob.last_used = time.monotonic()
+        self._entries[blob.blob_id].last_used = time.monotonic()
         self._blobs.move_to_end(blob.blob_id)
         return elapsed
 
@@ -423,6 +462,11 @@ class KVManager:
         new ``revision``, so the next snapshot is a fresh, epoch-correct id.
         """
         self._sync(dst_seq)
+        if self._pool is not None and int(dst_seq) not in self._pool.live():
+            raise ValueError(
+                f"fork_from_blob destination seq {dst_seq} is not a live lease: call "
+                "pool.acquire() first (a fork writes into an existing lease, not a "
+                "reserved id)")
         self._check_blob(blob)
         tail = self._tail.get(int(dst_seq))
         if tail is not None:
@@ -430,9 +474,7 @@ class KVManager:
                 f"fork_from_blob needs a fresh lease: seq {dst_seq} already holds cells up "
                 f"to {tail}; acquire a new lease instead")
         data = self._materialise(blob)
-        if len(data) != blob.raw_bytes:
-            raise RuntimeError(f"blob {blob.blob_id} is truncated: {len(data):,} B of "
-                               f"{blob.raw_bytes:,} B — refusing to fork")
+        self._check_data(blob, data, "fork")
         self._ctx.seq_rm(dst_seq, 0, -1)
         self._ctx.seq_set_data(data, dst_seq)
         self._bump(dst_seq)
@@ -445,11 +487,28 @@ class KVManager:
                 f"blob {blob.blob_id} has fingerprint {blob.fingerprint!r} but this manager "
                 f"is {self._fingerprint!r}: blobs are not portable across models, contexts, "
                 "n_ctx or n_seq_max")
+        if blob.n_tokens != blob.upto_pos + 1:
+            raise ValueError(
+                f"blob {blob.blob_id} claims n_tokens={blob.n_tokens} at "
+                f"upto_pos={blob.upto_pos}: the identity contradicts itself")
+        if self._pool is not None:
+            capacity = self._ctx.n_ctx // self._ctx.n_seq_max
+            if blob.n_tokens > capacity:
+                raise ValueError(
+                    f"blob {blob.blob_id} claims {blob.n_tokens} tokens, beyond the "
+                    f"{capacity}-cell capacity of one sequence (n_ctx // n_seq_max): "
+                    "forged or foreign blob")
         if self._blobs.get(blob.blob_id) is not blob:
             raise ValueError(
                 f"blob {blob.blob_id} is not registered with this manager: it belongs to "
                 "another manager, and restoring it would change the context before the "
                 "bookkeeping could fail")
+
+    @staticmethod
+    def _check_data(blob: KVBlob, data: bytes, action: str) -> None:
+        if len(data) != blob.raw_bytes:
+            raise RuntimeError(f"blob {blob.blob_id} is truncated: {len(data):,} B of "
+                               f"{blob.raw_bytes:,} B — refusing to {action}")
 
     def _check_epoch(self, blob: KVBlob, seq_id: int) -> None:
         """A blob from a released lease must never be restored into the new one."""
@@ -465,10 +524,12 @@ class KVManager:
 
     def _materialise(self, blob: KVBlob) -> bytes:
         """Live raw data (a hit) or a lazy reload of the LZ4 spill file."""
-        if blob.data is not None:
+        entry = self._entries[blob.blob_id]
+        if entry.data is not None:
             self._hits += 1
-            return blob.data
-        path = blob.disk_path
+            entry.last_used = time.monotonic()
+            return entry.data
+        path = entry.disk_path
         if path is None or not path.exists():
             raise RuntimeError(f"blob {blob.blob_id} has no live data and no spill file")
         try:
@@ -478,7 +539,7 @@ class KVManager:
         if len(data) != blob.raw_bytes:
             raise RuntimeError(f"spill file {path} is truncated: {len(data):,} B of "
                                f"{blob.raw_bytes:,} B")
-        blob.data, blob.disk_path = data, None
+        entry.data, entry.disk_path = data, None
         path.unlink(missing_ok=True)
         return data
 
@@ -501,33 +562,37 @@ class KVManager:
 
     def drop(self, blob_id: str) -> None:
         """Forget a blob and delete its spill file; unknown ids are a no-op."""
-        blob = self._blobs.pop(blob_id, None)
-        if blob is None:
+        entry = self._entries.pop(blob_id, None)
+        if self._blobs.pop(blob_id, None) is None or entry is None:
             return
-        if blob.disk_path is not None:
-            blob.disk_path.unlink(missing_ok=True)
-        blob.data, blob.disk_path, blob.pins = None, None, 0
+        if entry.disk_path is not None:
+            entry.disk_path.unlink(missing_ok=True)
+        entry.data = entry.disk_path = None
+        entry.pins = 0
 
     def pin(self, blob_id: str) -> None:
         """A node on the visible path blocks eviction of its blob."""
-        if (blob := self._blobs.get(blob_id)) is None:
+        if blob_id not in self._blobs:
             raise KeyError(blob_id)
-        blob.pins += 1
+        self._entries[blob_id].pins += 1
 
     def unpin(self, blob_id: str) -> None:
-        if (blob := self._blobs.get(blob_id)) is None:
+        if blob_id not in self._blobs:
             raise KeyError(blob_id)
-        if blob.pins <= 0:
+        entry = self._entries[blob_id]
+        if entry.pins <= 0:
             raise ValueError(f"unpin({blob_id}) below zero: blob has no pins")
-        blob.pins -= 1
+        entry.pins -= 1
 
     def close(self) -> None:
         """Drop every blob and spill file we created and reset counters; idempotent."""
-        for blob in self._blobs.values():
-            if blob.disk_path is not None:
-                blob.disk_path.unlink(missing_ok=True)
-            blob.data, blob.disk_path, blob.pins = None, None, 0
+        for entry in self._entries.values():
+            if entry.disk_path is not None:
+                entry.disk_path.unlink(missing_ok=True)
+            entry.data = entry.disk_path = None
+            entry.pins = 0
         self._blobs.clear()
+        self._entries.clear()
         self._evictions = self._hits = self._disk_capped = 0
 
     # -- budget ------------------------------------------------------------
@@ -535,10 +600,12 @@ class KVManager:
         """Spill LRU unpinned blobs until live bytes fit; pinned overflow raises."""
         while self._payload(True) > self._budget:
             victim = next((b for b in self._blobs.values()
-                           if b.pins == 0 and b.data is not None), None)
+                           if self._entries[b.blob_id].pins == 0
+                           and self._entries[b.blob_id].data is not None), None)
             if victim is None:
                 pinned = sorted(b.blob_id for b in self._blobs.values()
-                                if b.data is not None and b.pins > 0)
+                                if self._entries[b.blob_id].data is not None
+                                and self._entries[b.blob_id].pins > 0)
                 live = self._payload(True)
                 raise MemoryBudgetError(
                     f"snapshot budget {self._budget:,} B exceeded by "
@@ -547,11 +614,12 @@ class KVManager:
             self._spill(victim)
 
     def _spill(self, blob: KVBlob) -> None:
-        assert blob.data is not None
+        entry = self._entries[blob.blob_id]
+        assert entry.data is not None
         self._spill_dir.mkdir(parents=True, exist_ok=True)
         path = self._spill_dir / f"{blob.blob_id}.lz4"
-        path.write_bytes(lz4.frame.compress(blob.data, compression_level=LZ4_LEVEL))
-        blob.disk_path, blob.data = path, None
+        path.write_bytes(lz4.frame.compress(entry.data, compression_level=LZ4_LEVEL))
+        entry.disk_path, entry.data = path, None
         self._evictions += 1
         self._enforce_disk_cap()
 
@@ -559,15 +627,17 @@ class KVManager:
         cap = self._disk_cap()
         while self._payload(False) > cap:
             victim = next((b for b in self._blobs.values()
-                           if b.disk_path is not None and b.pins == 0), None)
+                           if self._entries[b.blob_id].disk_path is not None
+                           and self._entries[b.blob_id].pins == 0), None)
             if victim is None:
                 pinned = sorted(b.blob_id for b in self._blobs.values()
-                                if b.disk_path is not None and b.pins > 0)
+                                if self._entries[b.blob_id].disk_path is not None
+                                and self._entries[b.blob_id].pins > 0)
                 raise MemoryBudgetError(
                     f"spill disk cap {cap:,} B exceeded by {self._payload(False) - cap:,} B; "
                     f"every remaining disk blob is pinned: {pinned}")
-            victim.disk_path.unlink(missing_ok=True)
-            victim.disk_path = None
+            self._entries[victim.blob_id].disk_path.unlink(missing_ok=True)
+            self._entries.pop(victim.blob_id, None)
             self._blobs.pop(victim.blob_id, None)   # no copy anywhere: it is gone
             self._disk_capped += 1
 
@@ -582,7 +652,8 @@ class KVManager:
         return min(self._max_disk, int(DISK_FREE_FRACTION * free))
 
     def _payload(self, live: bool) -> int:
-        return sum(b.raw_bytes for b in self._blobs.values() if (b.data is not None) == live)
+        return sum(b.raw_bytes for b in self._blobs.values()
+                   if (self._entries[b.blob_id].data is not None) == live)
 
     def stats(self) -> SnapshotStats:
         return SnapshotStats(count=len(self._blobs), live_bytes=self._payload(True),

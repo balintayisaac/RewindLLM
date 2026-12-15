@@ -162,30 +162,70 @@ def test_context_close_is_idempotent_and_frees(model: Model) -> None:
         ctx.decode([11], 0, 0)
 
 
+def _run_isolated(body: str, lib_dir: Path, model_path: Path) -> "subprocess.CompletedProcess[str]":
+    """Run `body` in a child process with the model/context imports already done.
+
+    Both lifecycle tests below need a *second* Model while the module-scoped one
+    is alive; on this 2 GB box that doubles the suite's RSS (measured 1.18 GB), so
+    they run in a child process instead. The assertions are unchanged.
+    """
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    script = "\n".join([
+        "import sys",
+        f"sys.path.insert(0, {str(root)!r})",
+        "from pathlib import Path",
+        "from engine.llama_bindings import Context, Model, load_libraries",
+        f"load_libraries(Path({str(lib_dir)!r}))",
+        f"model_path = {str(model_path)!r}",
+        body,
+    ])
+    return subprocess.run([sys.executable, "-c", script], cwd=root,
+                          capture_output=True, text=True)
+
+
 def test_model_close(lib_dir: Path, model_path: Path) -> None:
-    load_libraries(lib_dir)  # idempotent
-    m = Model(model_path)
-    assert m.vocab.n_tokens == GATE_VOCAB
-    m.close()
-    m.close()  # idempotent
-    with pytest.raises(RuntimeError):
-        _ = m.vocab
+    proc = _run_isolated("""
+m = Model(model_path)
+assert m.vocab.n_tokens == 151_936
+m.close()
+m.close()  # idempotent
+try:
+    _ = m.vocab
+except RuntimeError:
+    print("closed-ok")
+else:
+    raise SystemExit("Model.vocab survived close()")
+""", lib_dir, model_path)
+    assert proc.returncode == 0, proc.stderr
+    assert "closed-ok" in proc.stdout
 
 
 def test_context_after_model_close_raises(lib_dir: Path, model_path: Path) -> None:
     """Closing the model under a live context must raise, not segfault.
 
     llama_context borrows the model's memory, so this was a real use-after-free
-    (reviewer reproduced exit 139) until _h() started checking the model.
+    (reviewer reproduced exit 139) until _h() started checking the model. Runs in
+    a child process for the same RSS reason as test_model_close.
     """
-    load_libraries(lib_dir)
-    m = Model(model_path)
-    c = Context(m, n_ctx=64, n_batch=64, n_ubatch=8, n_seq_max=1)
-    c.decode([11], 0, 0)
-    m.close()
-    with pytest.raises(RuntimeError, match="Model was closed"):
-        c.decode([11], 1, 0)
-    c.close()
+    proc = _run_isolated("""
+m = Model(model_path)
+c = Context(m, n_ctx=64, n_batch=64, n_ubatch=8, n_seq_max=1)
+c.decode([11], 0, 0)
+m.close()
+try:
+    c.decode([11], 1, 0)
+except RuntimeError as exc:
+    assert "Model was closed" in str(exc), exc
+    print("raised-ok")
+else:
+    raise SystemExit("decode after Model.close() did not raise")
+c.close()
+""", lib_dir, model_path)
+    assert proc.returncode == 0, proc.stderr
+    assert "raised-ok" in proc.stdout
 
 
 def test_abi_validation_raises_on_drift() -> None:

@@ -1,0 +1,490 @@
+"""Single-thread session core and the actor that owns it.
+
+``llama_context`` is not thread-safe. Rather than promise single-thread use in
+docstrings, this module enforces it: one worker thread owns the ``Model``,
+``Context``, ``KVManager``, ``Tracer`` and ``SessionTree``; every public
+``SessionCore`` method refuses to run on any other thread. Everything else talks
+to that thread through frozen commands and receives frozen events.
+
+Corollary, and the reason this file exists: no locking is added anywhere else.
+Serialization is the actor's job.
+
+Small additions this spec required (flagged in the Task 8 report): ``pause()``
+and ``resume()`` (the core had no way to leave/enter the ``paused`` state the
+actor's pause needs) and ``done_reason`` (the actor has to say *why* it stopped).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import queue
+import sqlite3
+import threading
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from engine.kv_manager import KVManager, SeqPool
+from engine.llama_bindings import Context, Model
+from engine.sampler import SamplerConfig
+from engine.tracer import BlobGone, Tracer
+from engine.tree import SessionTree, TokenNode, fork_branch
+
+State = Literal["new", "running", "paused", "done", "error"]
+
+
+# -- frozen events ---------------------------------------------------------
+@dataclass(frozen=True)
+class NodeEvent:
+    node: dict
+
+    def to_wire(self) -> dict:
+        return {"type": "node", "node": self.node}
+
+
+@dataclass(frozen=True)
+class StateEvent:
+    state: str
+    active_node_id: str | None
+
+    def to_wire(self) -> dict:
+        return {"type": "state", "state": self.state,
+                "active_node_id": self.active_node_id}
+
+
+@dataclass(frozen=True)
+class TreeEvent:
+    tree: dict
+
+    def to_wire(self) -> dict:
+        return {"type": "tree", "tree": self.tree}
+
+
+@dataclass(frozen=True)
+class TelemetryEvent:
+    rss_bytes: int
+    kv_live_bytes: int
+    kv_disk_bytes: int
+    snapshot_count: int
+
+    def to_wire(self) -> dict:
+        return {"type": "telemetry", "rss_bytes": self.rss_bytes,
+                "kv_live_bytes": self.kv_live_bytes,
+                "kv_disk_bytes": self.kv_disk_bytes,
+                "snapshot_count": self.snapshot_count}
+
+
+@dataclass(frozen=True)
+class ErrorEvent:
+    message: str
+    kind: str
+
+    def to_wire(self) -> dict:
+        return {"type": "error", "message": self.message, "kind": self.kind}
+
+
+@dataclass(frozen=True)
+class DoneEvent:
+    reason: str
+
+    def to_wire(self) -> dict:
+        return {"type": "done", "reason": self.reason}
+
+
+@dataclass(frozen=True)
+class ExportEvent:
+    path: str
+    format: str
+
+    def to_wire(self) -> dict:
+        return {"type": "export", "path": self.path, "format": self.format}
+
+
+AnyEvent = (NodeEvent | StateEvent | TreeEvent | TelemetryEvent | ErrorEvent
+            | DoneEvent | ExportEvent)
+
+
+@dataclass(frozen=True)
+class Command:
+    op: Literal["begin", "step", "start", "pause", "fork", "rewind", "swap_active",
+                "resume_to", "tree", "export", "stop"]
+    node_id: str | None = None
+    token_id: int | None = None
+    cfg: SamplerConfig | None = None
+    path: Path | None = None
+
+
+@dataclass(frozen=True)
+class SessionConfig:
+    model_path: Path
+    n_ctx: int
+    n_seq_max: int
+    n_batch: int = 64
+    n_ubatch: int = 64
+    n_threads: int = 4
+    budget_bytes: int = 512 * 2**20
+    spill_dir: Path = Path(".rewind")
+
+
+def _vm_rss() -> int:
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1]) * 1024
+    raise RuntimeError("VmRSS missing from /proc/self/status")
+
+
+class SessionCore:
+    """Owns one session's engine objects; only its bound thread may call it."""
+
+    def __init__(self, cfg: SessionConfig, prompt_tokens: list[int],
+                 sampler: SamplerConfig) -> None:
+        self._cfg = cfg
+        self._prompt_tokens = [int(token) for token in prompt_tokens]
+        self._owner: int | None = None
+        self._closed = False
+        self._state: State = "new"
+        self.max_tokens: int | None = None
+        self._done_reason: str | None = None
+        self._generated = 0
+        self._seq: int | None = None
+        self._model = Model(Path(cfg.model_path))
+        self._ctx = Context(self._model, n_ctx=cfg.n_ctx, n_batch=cfg.n_batch,
+                            n_ubatch=cfg.n_ubatch, n_seq_max=cfg.n_seq_max,
+                            n_threads=cfg.n_threads)
+        self._pool = SeqPool(cfg.n_seq_max, self._ctx)
+        self._kv = KVManager(self._ctx, budget_bytes=cfg.budget_bytes,
+                             spill_dir=Path(cfg.spill_dir), pool=self._pool)
+        self._tracer = Tracer(self._kv, self._model, sampler)
+        self._tree = SessionTree(f"session-{uuid.uuid4().hex[:8]}", self._prompt_tokens)
+
+    # -- state / ownership --------------------------------------------------
+    @property
+    def state(self) -> State:
+        return self._state
+
+    @property
+    def done_reason(self) -> str | None:
+        return self._done_reason
+
+    @property
+    def active_node_id(self) -> str | None:
+        node = self._tree.active()
+        return None if node is None else node.node_id
+
+    def bind_thread(self) -> None:
+        """Record the owning thread; the actor calls this once on its worker."""
+        if self._closed:
+            raise RuntimeError("SessionCore is closed")
+        ident = threading.get_ident()
+        if self._owner is not None and self._owner != ident:
+            raise RuntimeError(f"SessionCore already bound to thread {self._owner}")
+        self._owner = ident
+
+    def _require_owner_thread(self) -> None:
+        if self._closed:
+            raise RuntimeError("SessionCore is closed")
+        ident = threading.get_ident()
+        if self._owner is None:
+            raise RuntimeError("SessionCore.bind_thread() not called")
+        if ident != self._owner:
+            raise RuntimeError(
+                f"SessionCore is owned by thread {self._owner}, called from {ident}")
+
+    @staticmethod
+    def _node_wire(node: TokenNode) -> dict:
+        return SessionTree._node_wire(node)      # same dict the tree emits on the wire
+
+    # -- generation ---------------------------------------------------------
+    def begin(self) -> NodeEvent:
+        self._require_owner_thread()
+        if self._state != "new":
+            raise RuntimeError(f"begin() requires state 'new', got {self._state!r}")
+        seq = self._pool.acquire()
+        try:
+            result = self._tracer.prefill(seq, self._prompt_tokens)
+            blob = self._kv.snapshot(seq)
+        except BaseException:
+            self._pool.release(seq)
+            raise
+        node = self._tree.add_node(None, result, blob.blob_id)
+        self._tree.set_active(node.node_id)
+        self._seq = seq
+        self._generated = 1
+        self._state = "running"
+        self._note_eog(node)
+        return NodeEvent(self._node_wire(node))
+
+    def can_step(self) -> bool:
+        self._require_owner_thread()
+        if self._state != "running":
+            return False
+        return self.max_tokens is None or self._generated < self.max_tokens
+
+    def step(self) -> NodeEvent:
+        self._require_owner_thread()
+        if self._state != "running":
+            raise RuntimeError(f"step() requires state 'running', got {self._state!r}")
+        if not self.can_step():
+            raise RuntimeError("step() called after max_tokens or end of generation")
+        active = self._tree.active()
+        if active is None or self._seq is None:
+            raise RuntimeError("step() requires begin()")
+        result = self._tracer.append(self._seq, active.token_id)
+        node = self._tree.add_node(active.node_id, result,
+                                   self._kv.snapshot(self._seq).blob_id)
+        self._tree.set_active(node.node_id)
+        self._generated += 1
+        self._note_eog(node)
+        if self._state == "running" and self.max_tokens is not None \
+                and self._generated >= self.max_tokens:
+            self._state, self._done_reason = "done", "max_tokens"
+        return NodeEvent(self._node_wire(node))
+
+    def _note_eog(self, node: TokenNode) -> None:
+        if self._model.vocab.is_eog(node.token_id):
+            self._state, self._done_reason = "done", "eog"
+
+    def pause(self) -> StateEvent:
+        """Stop being steppable until ``resume()``/``start``; a scheduling pause."""
+        self._require_owner_thread()
+        if self._state == "running":
+            self._state = "paused"
+        return StateEvent(self._state, self.active_node_id)
+
+    def resume(self) -> None:
+        self._require_owner_thread()
+        if self._state != "paused":
+            raise RuntimeError(f"resume() requires state 'paused', got {self._state!r}")
+        self._state = "running"
+
+    # -- branches -----------------------------------------------------------
+    def fork(self, node_id: str, token_id: int,
+             cfg: SamplerConfig | None = None) -> NodeEvent:
+        self._require_owner_thread()
+        if self._state not in ("running", "paused"):
+            raise RuntimeError(f"fork() requires a live session, got {self._state!r}")
+        self._tree.get(node_id)                     # unknown node is a KeyError
+        fresh = self._pool.acquire()
+        try:
+            child = fork_branch(self._tree, self._kv, self._tracer, fresh, node_id,
+                                token_id, cfg)
+        except BaseException:
+            self._pool.release(fresh)
+            raise
+        self._seq = fresh
+        self._generated += 1
+        self._note_eog(child)
+        return NodeEvent(self._node_wire(child))
+
+    def rewind(self, node_id: str) -> StateEvent:
+        self._require_owner_thread()
+        self._tree.get(node_id)
+        self._tree.set_active(node_id)
+        self._state = "paused"
+        return StateEvent(self._state, node_id)
+
+    def swap_active(self, node_id: str) -> StateEvent:
+        return self.rewind(node_id)
+
+    def resume_to(self, node_id: str) -> NodeEvent:
+        """Time travel: put ``node_id``'s cells back and replay exactly one step."""
+        self._require_owner_thread()
+        node = self._tree.get(node_id)
+        if node.kv_blob_id is None:
+            raise BlobGone(f"node {node_id} has no durable KV snapshot (kv_blob_id is None)")
+        blob = self._kv.get(node.kv_blob_id)
+        if blob is None:
+            raise BlobGone(f"blob {node.kv_blob_id} is gone: cannot resume node {node_id}")
+        if blob.seq_id == self._seq:
+            self._kv.restore_by_id(self._seq, node.kv_blob_id)
+            result = self._tracer.resume_at(self._seq, node.kv_blob_id, node.token_id,
+                                            node.rng_state)
+        else:
+            fresh = self._pool.acquire()
+            try:
+                result = self._tracer.resume_at(fresh, node.kv_blob_id, node.token_id,
+                                                node.rng_state)
+            except BaseException:
+                self._pool.release(fresh)
+                raise
+            self._seq = fresh
+        self._tree.set_active(node_id)
+        child = self._tree.add_node(node_id, result,
+                                    self._kv.snapshot(self._seq).blob_id)
+        self._tree.set_active(child.node_id)
+        self._generated += 1
+        self._state = "running"
+        self._note_eog(child)
+        return NodeEvent(self._node_wire(child))
+
+    # -- reporting ----------------------------------------------------------
+    def snapshot_tree(self) -> TreeEvent:
+        self._require_owner_thread()
+        return TreeEvent(self._tree.to_wire())
+
+    def telemetry(self) -> TelemetryEvent:
+        self._require_owner_thread()
+        stats = self._kv.stats()
+        return TelemetryEvent(rss_bytes=_vm_rss(), kv_live_bytes=stats.live_bytes,
+                              kv_disk_bytes=stats.disk_bytes,
+                              snapshot_count=stats.count)
+
+    def export(self, path: Path) -> ExportEvent:
+        """Write ``tree.to_wire()`` as JSON or a one-table SQLite placeholder.
+
+        The real SQLite schema belongs to the export task; this is the actor hook.
+        """
+        self._require_owner_thread()
+        path = Path(path)
+        wire = self._tree.to_wire()
+        if path.suffix == ".json":
+            path.write_text(json.dumps(wire, indent=2), encoding="utf-8")
+            fmt = "json"
+        elif path.suffix in (".sqlite", ".sqlite3", ".db"):
+            conn = sqlite3.connect(path)
+            try:
+                conn.execute("CREATE TABLE IF NOT EXISTS trace "
+                             "(session_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+                conn.execute("INSERT OR REPLACE INTO trace VALUES (?, ?)",
+                             (wire["session_id"], json.dumps(wire)))
+                conn.commit()
+            finally:
+                conn.close()
+            fmt = "sqlite"
+        else:
+            raise ValueError(f"unsupported export suffix {path.suffix!r}: use .json or .sqlite")
+        return ExportEvent(path=str(path), format=fmt)
+
+    # -- lifecycle ----------------------------------------------------------
+    def close(self) -> None:
+        """Terminal, idempotent: release leases, drop blobs, free model/context."""
+        if self._closed:
+            return
+        ident = threading.get_ident()
+        if self._owner is not None and ident != self._owner:
+            raise RuntimeError(
+                f"SessionCore is owned by thread {self._owner}, called from {ident}")
+        self._closed = True
+        for seq in self._pool.live():
+            try:
+                self._pool.release(seq)
+            except Exception:                     # noqa: BLE001 — closing must finish
+                pass
+        self._kv.close()                          # drops blobs and closes the context
+        self._model.close()
+        self._state = "done"
+
+
+class EngineActor:
+    """The only thing allowed to touch a core: one worker thread, frozen commands."""
+
+    def __init__(self, core: SessionCore, loop: asyncio.AbstractEventLoop,
+                 queue_maxsize: int = 1024) -> None:
+        self._core = core
+        self._loop = loop
+        self.events: asyncio.Queue = asyncio.Queue()
+        self._commands: queue.Queue = queue.Queue(maxsize=queue_maxsize)
+        self._pause = threading.Event()
+        self._closed = False
+        self._thread: threading.Thread | None = None
+        self._sentinel = object()
+
+    def start(self) -> None:
+        if self._closed:
+            raise RuntimeError("EngineActor is stopped")
+        if self._thread is not None:
+            raise RuntimeError("EngineActor already started")
+        self._thread = threading.Thread(target=self._run, name="rewindllm-actor",
+                                        daemon=False)
+        self._thread.start()
+
+    def submit(self, cmd: Command) -> None:
+        if self._closed:
+            raise RuntimeError("EngineActor is stopped")
+        if cmd.op == "stop":
+            self.stop()
+            return
+        if cmd.op == "pause":
+            self._pause.set()                     # checked between tokens by the loop
+        self._commands.put(cmd)
+
+    def stop(self, timeout: float = 10.0) -> None:
+        if self._closed:
+            return
+        self._closed = True                       # the start loop also checks this
+        self._commands.put(self._sentinel)
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+            if thread.is_alive():
+                raise RuntimeError(f"EngineActor thread did not stop within {timeout}s")
+
+    # -- worker -------------------------------------------------------------
+    def _run(self) -> None:
+        try:
+            self._core.bind_thread()
+            while True:
+                item = self._commands.get()
+                if item is self._sentinel:
+                    break
+                try:
+                    self._dispatch(item)
+                except Exception as exc:          # noqa: BLE001 — worker survives
+                    self._emit(ErrorEvent(str(exc), type(exc).__name__))
+        finally:
+            try:
+                self._core.close()                # on the worker thread, never the caller's
+            except Exception as exc:              # noqa: BLE001
+                self._emit(ErrorEvent(str(exc), type(exc).__name__))
+
+    def _emit(self, event: AnyEvent) -> None:
+        self._loop.call_soon_threadsafe(self.events.put_nowait, event)
+
+    def _dispatch(self, cmd: Command) -> None:
+        core = self._core
+        if cmd.op == "begin":
+            self._emit(core.begin())
+            self._emit(StateEvent(core.state, core.active_node_id))
+        elif cmd.op == "step":
+            self._emit(core.step())
+            if core.state != "running":
+                self._emit(StateEvent(core.state, core.active_node_id))
+                if core.state == "done":
+                    self._emit(DoneEvent(core.done_reason or "done"))
+        elif cmd.op == "start":
+            if core.state == "paused":
+                core.resume()
+            self._pause.clear()
+            while core.can_step() and not self._pause.is_set() and not self._closed:
+                self._emit(core.step())
+            if self._pause.is_set() and core.state == "running":
+                core.pause()
+            self._emit(StateEvent(core.state, core.active_node_id))
+            if core.state == "done":
+                self._emit(DoneEvent(core.done_reason or "done"))
+        elif cmd.op == "pause":
+            self._emit(core.pause())
+        elif cmd.op == "fork":
+            if cmd.node_id is None or cmd.token_id is None:
+                raise ValueError("fork requires node_id and token_id")
+            self._emit(core.fork(cmd.node_id, cmd.token_id, cmd.cfg))
+            self._emit(core.snapshot_tree())
+        elif cmd.op in ("rewind", "swap_active"):
+            if cmd.node_id is None:
+                raise ValueError(f"{cmd.op} requires node_id")
+            self._emit(core.rewind(cmd.node_id) if cmd.op == "rewind"
+                       else core.swap_active(cmd.node_id))
+        elif cmd.op == "resume_to":
+            if cmd.node_id is None:
+                raise ValueError("resume_to requires node_id")
+            self._emit(core.resume_to(cmd.node_id))
+        elif cmd.op == "tree":
+            self._emit(core.snapshot_tree())
+            self._emit(core.telemetry())
+        elif cmd.op == "export":
+            if cmd.path is None:
+                raise ValueError("export requires path")
+            self._emit(core.export(cmd.path))
+        else:
+            raise ValueError(f"unknown op {cmd.op!r}")

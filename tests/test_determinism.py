@@ -112,6 +112,10 @@ def test_replay_is_bit_identical(ctx: Context, kv: KVManager, model: Model,
     assert blob.n_tokens == base + SNAPSHOT_AT
     assert kv.tail(0) == base + N_TOKENS - 1
 
+    # Destroy every cell first: a restore that is a silent no-op must not be able
+    # to pass by reading cells the sequence already held (the round-1 bug class).
+    kv.seq_rm(0, 0)
+    assert kv.tail(0) is None
     t0 = time.perf_counter()
     kv.restore_by_id(0, blob.blob_id)
     kv_ms = (time.perf_counter() - t0) * 1e3
@@ -167,6 +171,32 @@ def test_gate_would_catch_a_lost_kv(ctx: Context, kv: KVManager, model: Model,
                               results[SNAPSHOT_AT].rng_state)
     assert replay.token_id == tokens[SNAPSHOT_AT + 1]
     assert int(np.count_nonzero(tracer.last_logits() != row_after)) == 0
+
+
+def test_corrupt_payload_is_detected(ctx: Context, kv: KVManager, model: Model,
+                                     prompt_ids: list[int]) -> None:
+    """A payload that loads (length checks pass) but is wrong must change the row.
+
+    ``_entries`` is private on purpose: no public API corrupts storage, and this
+    is the one legitimate caller — it simulates a blob that passed every
+    validation and still describes different cells.
+    """
+    tracer = Tracer(kv, model, GREEDY)
+    results, tokens, blob, row_after = _run_and_snapshot(tracer, kv, 0, prompt_ids)
+
+    entry = kv._entries[blob.blob_id]
+    data = bytearray(entry.data)
+    for i in range(1024, 1024 + 4096):          # inside the cell payload, past the header
+        data[i] ^= 0xFF
+    entry.data = bytes(data)
+    assert len(entry.data) == blob.raw_bytes, "corruption changed the payload length"
+
+    replay = tracer.resume_at(0, blob.blob_id, tokens[SNAPSHOT_AT],
+                              results[SNAPSHOT_AT].rng_state)
+    diff = int(np.count_nonzero(tracer.last_logits() != row_after))
+    print(f"\ncorrupt payload: logit_diff={diff} of {row_after.size}")
+    assert isinstance(replay.token_id, int)
+    assert diff > 0, "a corrupted payload produced the reference logits"
 
 
 def test_sibling_branch_from_same_blob_differs(model: Model, prompt_ids: list[int],

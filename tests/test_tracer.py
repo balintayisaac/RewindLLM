@@ -35,6 +35,11 @@ PROMPT = "<|im_start|>user\nExplain KV cache briefly.<|im_end|>\n<|im_start|>ass
 GREEDY = SamplerConfig(temperature=0.0)
 TELEMETRY_CFG = SamplerConfig(temperature=0.8, top_k=64, top_p=1.0, min_p=0.0, seed=0)
 SEEDED = SamplerConfig(temperature=1.0, top_k=40, top_p=1.0, min_p=0.0, seed=7)
+# Greedy reference for the 14-token ChatML prompt above. The ids are the
+# reference; the text is their human-readable form. A model or tokenizer swap
+# must fail this, not silently produce a different-but-deterministic sequence.
+GOLDEN_IDS = [32, 1376, 19083, 6500, 10533, 821, 304, 264]
+GOLDEN_TEXT = "A key-value cache stores data in a"
 
 
 @pytest.fixture(scope="module")
@@ -211,9 +216,13 @@ def test_rng_state_json_roundtrip_reproduces_branch(kv: KVManager, model: Model,
 
 
 def test_greedy_is_bit_exact(kv: KVManager, model: Model, prompt_ids: list[int]) -> None:
-    first = [r.token_id for r in _run(Tracer(kv, model, GREEDY), 0, prompt_ids, 8)]
+    run = _run(Tracer(kv, model, GREEDY), 0, prompt_ids, 8)
+    first = [r.token_id for r in run]
+    text = "".join(r.token_text for r in run)
     second = [r.token_id for r in _run(Tracer(kv, model, GREEDY), 1, prompt_ids, 8)]
-    print(f"\ngreedy 8 tokens: {first}")
+    print(f"\ngreedy 8 tokens: {first} {text!r}")
+    assert first == GOLDEN_IDS, f"greedy ids changed: {first}"
+    assert text == GOLDEN_TEXT, f"greedy text changed: {text!r}"
     assert first == second
 
 

@@ -82,12 +82,17 @@ def test_last_logits_is_a_copy(ctx: Context) -> None:
     assert np.array_equal(first, snapshot), "last_logits() returned a live view of C memory"
 
 
-def test_decode_200_tokens_chunks(ctx: Context) -> None:
-    tokens = [11 + (i % 40) for i in range(200)]
-    ctx.decode(tokens, 0, 0)  # must chunk into 64-token slices, not raise
-    logits = ctx.last_logits()
-    assert logits.shape == (GATE_VOCAB,)
-    assert np.isfinite(logits).all()
+def test_decode_200_tokens_chunks(model: Model) -> None:
+    # capacity is n_ctx // n_seq_max, so give the sequence room for 200 tokens
+    ctx = Context(model, n_ctx=512, n_batch=64, n_ubatch=64, n_seq_max=2)
+    try:
+        tokens = [11 + (i % 40) for i in range(200)]
+        ctx.decode(tokens, 0, 0)  # must chunk into 64-token slices, not raise
+        logits = ctx.last_logits()
+        assert logits.shape == (GATE_VOCAB,)
+        assert np.isfinite(logits).all()
+    finally:
+        ctx.close()
 
 
 def test_seq_cp_config(model: Model) -> None:
@@ -132,6 +137,23 @@ def test_seq_set_data_rejects_truncated_buffer(ctx: Context) -> None:
     blob = ctx.seq_get_data(0)
     with pytest.raises(RuntimeError, match="truncated"):
         ctx.seq_set_data(blob[:-1000], 1)
+
+
+def test_context_decode_rejects_past_capacity(model: Model) -> None:
+    """b6500 silently accepts a past-capacity decode at small n_ctx (measured at
+    32 and 64); the binding must refuse it before llama.cpp touches the cache."""
+    ctx = Context(model, n_ctx=64, n_batch=64, n_ubatch=64, n_seq_max=1)
+    try:
+        ctx.decode([11 + (i % 40) for i in range(64)], 0, 0)
+        with pytest.raises(ValueError, match="capacity"):
+            ctx.decode([42], 64, 0)
+        with pytest.raises(ValueError, match="capacity"):
+            ctx.decode([42, 43], 63, 0)
+        with pytest.raises(ValueError, match="capacity"):
+            ctx.decode([42], -1, 0)
+        assert ctx.seq_get_size(0) > 0
+    finally:
+        ctx.close()
 
 
 def test_seq_cp_is_full_buffer_only(ctx: Context) -> None:
@@ -182,8 +204,20 @@ def _run_isolated(body: str, lib_dir: Path, model_path: Path) -> "subprocess.Com
         f"model_path = {str(model_path)!r}",
         body,
     ])
-    return subprocess.run([sys.executable, "-c", script], cwd=root,
+    proc = subprocess.run([sys.executable, "-c", script], cwd=root,
                           capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    # A child that prints to stderr and still exits 0 must fail the harness: llama
+    # logs are silenced, so any banner (Traceback/Error/error/failed or otherwise)
+    # means the assertion inside the child did not really hold.
+    assert proc.stderr == "", f"child wrote to stderr: {proc.stderr!r}"
+    return proc
+
+
+def test_isolated_harness_rejects_stderr(lib_dir: Path, model_path: Path) -> None:
+    """A child that writes to stderr must fail the harness even when it exits 0."""
+    with pytest.raises(AssertionError, match="stderr"):
+        _run_isolated("import sys\nprint('oops', file=sys.stderr)\n", lib_dir, model_path)
 
 
 def test_model_close(lib_dir: Path, model_path: Path) -> None:

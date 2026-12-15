@@ -470,14 +470,31 @@ class Context:
     def n_threads(self) -> int:
         return self._n_threads
 
+    @property
+    def capacity(self) -> int:
+        """Tokens one sequence can hold: ``n_ctx // n_seq_max`` (b6500 partitions the
+        cells across sequences). llama.cpp only enforces this once n_ctx is large."""
+        return self._n_ctx // self._n_seq_max
+
     def decode(self, tokens: Sequence[int], pos0: int, seq_id: int,
                logits_last: bool = True) -> None:
-        """Decode `tokens` at positions `pos0..` into `seq_id`, chunked by n_batch."""
-        ctx, batch = self._h(), self._batch
-        assert batch is not None
+        """Decode `tokens` at positions `pos0..` into `seq_id`, chunked by n_batch.
+
+        The request is validated against one sequence's capacity first: b6500 is
+        permissive at small ``n_ctx`` (measured at 32 and 64 cells) and would
+        otherwise accept an overflow that the KV manager cannot model.
+        """
         todo = [int(t) for t in tokens]
         if not todo:
             raise ValueError("decode() requires at least one token")
+        capacity = self.capacity
+        if int(pos0) < 0 or int(pos0) + len(todo) > capacity:
+            raise ValueError(
+                f"decode(pos0={pos0}, n_tokens={len(todo)}) does not fit one sequence: "
+                f"positions [{pos0}, {int(pos0) + len(todo) - 1}] vs capacity "
+                f"{capacity} cells (n_ctx={self._n_ctx} // n_seq_max={self._n_seq_max})")
+        ctx, batch = self._h(), self._batch
+        assert batch is not None
         self._has_logits = False
         for start in range(0, len(todo), self._n_batch):
             chunk = todo[start:start + self._n_batch]

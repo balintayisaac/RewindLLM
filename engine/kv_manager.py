@@ -27,6 +27,13 @@ Only operations whose effect on cells this class can model are exposed:
 old-epoch blob cannot be restored into a re-acquired lease (use
 ``fork_from_blob``). The context itself is never returned: ``telemetry()`` gives
 frozen scalars and ``last_logits()`` is the only row accessor.
+
+Two corollaries of owning the state. **Capacity**: one sequence holds at most
+``n_ctx // n_seq_max`` cells, and b6500 accepts an overflow at small ``n_ctx``
+only to fail later, so ``decode``, ``snapshot`` and a restored blob are all
+checked against that bound before llama.cpp sees them. **Terminality**: after
+``close()`` there is no state left to answer from, so every mutating method
+raises and the context is closed exactly once.
 """
 from __future__ import annotations
 
@@ -258,6 +265,12 @@ class KVManager:
     the real blob is ``588 + 4·n_seq_max + 12·n + n·cell_bytes``, so a value
     measured at 16 tokens is header-inflated, and a 4096-token snapshot is where
     that inflation used to show up as a bogus bound failure.
+
+    ``close()`` is terminal: it drops every blob and file, forgets the tail and
+    revision state (so ``tail()`` is ``None`` and ``revision()`` is ``0``), closes
+    the context once, and makes every mutating method raise. ``stats()``,
+    ``get()``, ``fingerprint`` and ``telemetry()`` keep answering from cached
+    values or zeros.
     """
 
     def __init__(self, ctx: Context, budget_bytes: int = DEFAULT_BUDGET_BYTES,
@@ -272,7 +285,12 @@ class KVManager:
         self._budget, self._max_disk = int(budget_bytes), int(max_disk_bytes)
         self._spill_dir = Path(spill_dir)
         self._fingerprint = fingerprint or context_fingerprint(ctx)
-        self._bytes_per_token = int(bytes_per_token) if bytes_per_token else None
+        model = ctx.model
+        self._bpt_value = (int(bytes_per_token) if bytes_per_token else
+                           predict_kv_bytes_per_token(model.n_layer, model.n_head_kv,
+                                                      model.head_dim))
+        self._model_desc = model.desc
+        self._closed = False
         self._blobs: OrderedDict[str, KVBlob] = OrderedDict()   # identity + LRU order
         self._entries: dict[str, _Entry] = {}                   # storage, keyed alike
         self._revision: dict[int, int] = {}
@@ -284,16 +302,19 @@ class KVManager:
     def fingerprint(self) -> str:
         return self._fingerprint
 
+    @property
+    def _capacity(self) -> int:
+        """Cells one sequence can hold: ``n_ctx // n_seq_max``."""
+        return self._ctx.n_ctx // self._ctx.n_seq_max
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("KVManager is closed: its snapshots, tail and revision "
+                               "state are gone; build a new manager for the context")
+
     def last_logits(self) -> np.ndarray:
         """The last decoded row (a copy); the tracer uses this, not the context."""
         return self._ctx.last_logits()
-
-    def _bpt(self) -> int:
-        """Measured bytes/token when the session supplied it, else the arithmetic one."""
-        if self._bytes_per_token is not None:
-            return self._bytes_per_token
-        m = self._ctx.model
-        return predict_kv_bytes_per_token(m.n_layer, m.n_head_kv, m.head_dim)
 
     def telemetry(self) -> ContextTelemetry:
         """Frozen scalars about the context; there is no live object to mutate.
@@ -306,11 +327,11 @@ class KVManager:
         return ContextTelemetry(
             n_ctx=ctx.n_ctx, n_batch=ctx.n_batch, n_ubatch=ctx.n_ubatch,
             n_seq_max=ctx.n_seq_max, n_threads=ctx.n_threads,
-            kv_bytes_total=self._bpt() * ctx.n_ctx, model_desc=ctx.model.desc)
+            kv_bytes_total=self._bpt_value * ctx.n_ctx, model_desc=self._model_desc)
 
     def _sync(self, seq_id: int) -> None:
         """Reconcile with the pool: a new epoch means release wiped the cells."""
-        if self._pool is None:
+        if self._closed or self._pool is None:
             return
         seq_id, epoch = int(seq_id), self._pool.epoch(seq_id)
         seen = self._epoch_seen.get(seq_id)
@@ -338,6 +359,7 @@ class KVManager:
     def decode(self, seq_id: int, tokens: Sequence[int], pos0: int,
                logits_last: bool = True) -> None:
         """Append ``tokens`` at the live tail (``pos0 == tail + 1``, or 0 when empty)."""
+        self._require_open()
         self._sync(seq_id)
         current = self._tail.get(int(seq_id))
         expected = 0 if current is None else current + 1
@@ -346,6 +368,12 @@ class KVManager:
                 f"decode(seq={seq_id}, pos0={pos0}) would leave a gap: the live tail is "
                 f"{'empty' if current is None else current}, so the next position is "
                 f"{expected}")
+        if int(pos0) + len(tokens) > self._capacity:
+            raise ValueError(
+                f"decode(seq={seq_id}, pos0={pos0}, n_tokens={len(tokens)}) would hold "
+                f"{int(pos0) + len(tokens)} tokens, beyond the {self._capacity}-cell "
+                f"capacity of one sequence (n_ctx={self._ctx.n_ctx} // "
+                f"n_seq_max={self._ctx.n_seq_max})")
         self._ctx.decode(tokens, pos0, seq_id, logits_last=logits_last)
         self._bump(seq_id)
         self._tail[int(seq_id)] = int(pos0) + len(tokens) - 1
@@ -353,6 +381,7 @@ class KVManager:
     def seq_rm(self, seq_id: int, p0: int) -> bool:
         """Truncate the sequence to ``[0, p0-1]``. Suffix only: the cells must stay a
         prefix, or ``tail``/``n_tokens`` would describe cells that are not there."""
+        self._require_open()
         p0 = int(p0)
         if p0 < 0:
             raise ValueError(f"seq_rm needs p0 >= 0 (suffix truncation), got {p0}")
@@ -367,6 +396,7 @@ class KVManager:
     def seq_cp(self, src: int, dst: int) -> None:
         """Copy all of ``src`` onto ``dst``. b6500 aborts on a partial copy, so a
         range cannot be requested (and the destination becomes an exact copy)."""
+        self._require_open()
         self._sync(src)
         self._sync(dst)
         if self._pool is not None:
@@ -384,16 +414,23 @@ class KVManager:
     # -- snapshots ---------------------------------------------------------
     def snapshot(self, seq_id: int, upto_pos: int | None = None) -> KVBlob:
         """Capture the cells ``[0, live tail]`` (raw in memory, LZ4 on disk)."""
+        self._require_open()
         self._sync(seq_id)
         tail = self._tail.get(int(seq_id))
         if tail is None:
             raise ValueError(f"sequence {seq_id} is empty: nothing to snapshot")
-        if upto_pos is None:
-            upto_pos = tail
-        elif int(upto_pos) != tail:
+        requested = tail if upto_pos is None else int(upto_pos)
+        if requested + 1 > self._capacity:
+            raise ValueError(
+                f"snapshot(seq={seq_id}, upto_pos={requested}) would hold "
+                f"{requested + 1} tokens, beyond the {self._capacity}-cell capacity of "
+                f"one sequence (n_ctx={self._ctx.n_ctx} // "
+                f"n_seq_max={self._ctx.n_seq_max})")
+        if upto_pos is not None and requested != tail:
             raise ValueError(
                 f"snapshot(seq={seq_id}, upto_pos={upto_pos}) is not the live tail "
                 f"({tail}): decode up to {upto_pos} or truncate to it first")
+        upto_pos = requested
         t0 = time.perf_counter()
         epoch = self._pool.epoch(seq_id) if self._pool is not None else 0
         revision = self._revision.get(int(seq_id), 0)
@@ -424,6 +461,7 @@ class KVManager:
     def restore(self, seq_id: int, blob: KVBlob) -> float:
         """Put the blob's cells back; returns the seconds spent in the KV calls
         (disk decompression is I/O and happens before the timer)."""
+        self._require_open()
         self._sync(seq_id)
         self._check_blob(blob)
         self._check_epoch(blob, seq_id)
@@ -441,6 +479,7 @@ class KVManager:
 
     def resume(self, seq_id: int, blob: KVBlob, last_token: int, last_pos: int) -> np.ndarray:
         """Restore, then rebuild logits for ``last_pos`` with exactly one forward pass."""
+        self._require_open()
         if last_pos < 0:
             raise ValueError(f"last_pos must be >= 0, got {last_pos}")
         if last_pos > blob.upto_pos:
@@ -461,6 +500,7 @@ class KVManager:
         source blob is not modified. The new lease gets the blob's ``tail`` and a
         new ``revision``, so the next snapshot is a fresh, epoch-correct id.
         """
+        self._require_open()
         self._sync(dst_seq)
         if self._pool is not None and int(dst_seq) not in self._pool.live():
             raise ValueError(
@@ -491,13 +531,11 @@ class KVManager:
             raise ValueError(
                 f"blob {blob.blob_id} claims n_tokens={blob.n_tokens} at "
                 f"upto_pos={blob.upto_pos}: the identity contradicts itself")
-        if self._pool is not None:
-            capacity = self._ctx.n_ctx // self._ctx.n_seq_max
-            if blob.n_tokens > capacity:
-                raise ValueError(
-                    f"blob {blob.blob_id} claims {blob.n_tokens} tokens, beyond the "
-                    f"{capacity}-cell capacity of one sequence (n_ctx // n_seq_max): "
-                    "forged or foreign blob")
+        if blob.n_tokens > self._capacity:
+            raise ValueError(
+                f"blob {blob.blob_id} claims {blob.n_tokens} tokens, beyond the "
+                f"{self._capacity}-cell capacity of one sequence (n_ctx={self._ctx.n_ctx} "
+                f"// n_seq_max={self._ctx.n_seq_max}): forged or foreign blob")
         if self._blobs.get(blob.blob_id) is not blob:
             raise ValueError(
                 f"blob {blob.blob_id} is not registered with this manager: it belongs to "
@@ -549,6 +587,7 @@ class KVManager:
         return self._blobs.get(blob_id)
 
     def restore_by_id(self, seq_id: int, blob_id: str) -> float:
+        self._require_open()
         if (blob := self._blobs.get(blob_id)) is None:
             raise KeyError(blob_id)
         return self.restore(seq_id, blob)
@@ -556,12 +595,14 @@ class KVManager:
     def resume_by_id(self, seq_id: int, blob_id: str, last_token: int,
                      last_pos: int) -> np.ndarray:
         """``resume`` by id, so the tracer never has to call ``get`` first."""
+        self._require_open()
         if (blob := self._blobs.get(blob_id)) is None:
             raise KeyError(blob_id)
         return self.resume(seq_id, blob, last_token, last_pos)
 
     def drop(self, blob_id: str) -> None:
         """Forget a blob and delete its spill file; unknown ids are a no-op."""
+        self._require_open()
         entry = self._entries.pop(blob_id, None)
         if self._blobs.pop(blob_id, None) is None or entry is None:
             return
@@ -572,11 +613,13 @@ class KVManager:
 
     def pin(self, blob_id: str) -> None:
         """A node on the visible path blocks eviction of its blob."""
+        self._require_open()
         if blob_id not in self._blobs:
             raise KeyError(blob_id)
         self._entries[blob_id].pins += 1
 
     def unpin(self, blob_id: str) -> None:
+        self._require_open()
         if blob_id not in self._blobs:
             raise KeyError(blob_id)
         entry = self._entries[blob_id]
@@ -585,7 +628,16 @@ class KVManager:
         entry.pins -= 1
 
     def close(self) -> None:
-        """Drop every blob and spill file we created and reset counters; idempotent."""
+        """Terminal: drop every blob and file, forget all state, close the context once.
+
+        Idempotent. Afterwards every mutating method raises ``RuntimeError``;
+        ``stats()`` is zero, ``get()`` is ``None``, ``tail()`` is ``None``,
+        ``revision()`` is ``0``, and ``fingerprint``/``telemetry()`` still answer
+        from values cached at construction.
+        """
+        if self._closed:
+            return
+        self._closed = True
         for entry in self._entries.values():
             if entry.disk_path is not None:
                 entry.disk_path.unlink(missing_ok=True)
@@ -593,11 +645,16 @@ class KVManager:
             entry.pins = 0
         self._blobs.clear()
         self._entries.clear()
+        self._tail.clear()
+        self._revision.clear()
+        self._epoch_seen.clear()
         self._evictions = self._hits = self._disk_capped = 0
+        self._ctx.close()
 
     # -- budget ------------------------------------------------------------
     def enforce_budget(self) -> None:
         """Spill LRU unpinned blobs until live bytes fit; pinned overflow raises."""
+        self._require_open()
         while self._payload(True) > self._budget:
             victim = next((b for b in self._blobs.values()
                            if self._entries[b.blob_id].pins == 0

@@ -73,7 +73,7 @@ def model(lib_dir: Path, model_path: Path) -> Model:
 
 @pytest.fixture()
 def ctx(model: Model) -> Context:
-    c = Context(model, n_ctx=256, n_batch=64, n_ubatch=64, n_seq_max=8)
+    c = Context(model, n_ctx=512, n_batch=64, n_ubatch=64, n_seq_max=8)
     yield c
     c.close()
 
@@ -706,6 +706,83 @@ def test_forged_capacity_rejected(ctx: Context, tmp_path: Path, monkeypatch) -> 
         manager.close()
 
 
+def test_close_is_terminal(ctx: Context, kv: KVManager) -> None:
+    """After close() there is no state to answer from: every mutation must refuse."""
+    _decode(kv, 20)
+    blob = kv.snapshot(0)
+    old_id = blob.blob_id
+    kv.close()
+    for name, call in (
+        ("decode", lambda: kv.decode(0, TOKENS[20:21], 20)),
+        ("seq_rm", lambda: kv.seq_rm(0, 0)),
+        ("seq_cp", lambda: kv.seq_cp(0, 1)),
+        ("snapshot", lambda: kv.snapshot(0)),
+        ("restore", lambda: kv.restore(0, blob)),
+        ("restore_by_id", lambda: kv.restore_by_id(0, old_id)),
+        ("resume", lambda: kv.resume(0, blob, TOKENS[19], 19)),
+        ("resume_by_id", lambda: kv.resume_by_id(0, old_id, TOKENS[19], 19)),
+        ("fork_from_blob", lambda: kv.fork_from_blob(1, blob)),
+        ("pin", lambda: kv.pin(old_id)),
+        ("unpin", lambda: kv.unpin(old_id)),
+        ("drop", lambda: kv.drop(old_id)),
+        ("enforce_budget", lambda: kv.enforce_budget()),
+    ):
+        with pytest.raises(RuntimeError, match="closed"):
+            call()
+    st = kv.stats()
+    assert (st.count, st.live_bytes, st.disk_bytes) == (0, 0, 0)
+    assert (st.evictions, st.hits, st.disk_capped) == (0, 0, 0)
+    assert kv.get(old_id) is None
+    assert kv.tail(0) is None and kv.revision(0) == 0
+    assert kv.fingerprint                     # cached, still answerable
+    assert kv.telemetry().n_ctx == 512        # cached, still answerable
+    kv.close()                                 # idempotent, terminal
+    assert ctx._ctx is None and ctx._batch is None, "context was not closed"
+    ctx.close()                                # no double llama_free
+
+
+def test_manager_decode_rejects_past_capacity(ctx: Context, tmp_path: Path) -> None:
+    """The manager enforces n_ctx // n_seq_max even where llama.cpp is permissive."""
+    small = Context(ctx.model, n_ctx=64, n_batch=64, n_ubatch=64, n_seq_max=1)
+    manager = KVManager(small, spill_dir=tmp_path / "cap-decode")
+    try:
+        manager.decode(0, TOKENS[:64], 0)      # exactly capacity
+        assert manager.tail(0) == 63
+        with pytest.raises(ValueError, match="capacity"):
+            manager.decode(0, [TOKENS[0]], 64)
+        assert manager.tail(0) == 63, "the rejected decode changed the tail"
+    finally:
+        manager.close()
+        small.close()
+
+
+def test_snapshot_rejects_past_capacity(ctx: Context, tmp_path: Path) -> None:
+    """A snapshot may not claim more cells than one sequence can hold."""
+    small = Context(ctx.model, n_ctx=64, n_batch=64, n_ubatch=64, n_seq_max=1)
+    manager = KVManager(small, spill_dir=tmp_path / "cap-snap")
+    try:
+        manager.decode(0, TOKENS[:64], 0)
+        with pytest.raises(ValueError, match="capacity"):
+            manager.snapshot(0, 64)            # would be 65 cells
+        assert manager.stats().count == 0, "the rejected snapshot registered a blob"
+    finally:
+        manager.close()
+        small.close()
+
+
+def test_no_pool_restore_rejects_forged_capacity(ctx: Context, kv: KVManager,
+                                                 monkeypatch) -> None:
+    """Capacity is checked for a pool-less manager too, before any C call."""
+    _decode(kv, 20)
+    blob = kv.snapshot(0)
+    capacity = ctx.n_ctx // ctx.n_seq_max
+    forged = dataclasses.replace(blob, upto_pos=capacity, n_tokens=capacity + 1)
+    calls = _watch_calls(kv, monkeypatch)
+    with pytest.raises(ValueError, match="capacity"):
+        kv.restore(0, forged)
+    assert calls == [], f"the rejected blob reached the context: {calls}"
+
+
 def test_manager_exposes_no_ctx_escape_hatch(kv: KVManager) -> None:
     """No public attribute may hand out the live Context; telemetry is frozen scalars."""
     assert not hasattr(kv, "ctx")
@@ -716,8 +793,8 @@ def test_manager_exposes_no_ctx_escape_hatch(kv: KVManager) -> None:
     tele = kv.telemetry()
     assert isinstance(tele, ContextTelemetry)
     assert (tele.n_ctx, tele.n_batch, tele.n_ubatch, tele.n_seq_max, tele.n_threads) == (
-        256, 64, 64, 8, 4)
-    assert tele.kv_bytes_total == predict_kv_bytes_per_token(24, 2, 64) * 256
+        512, 64, 64, 8, 4)
+    assert tele.kv_bytes_total == predict_kv_bytes_per_token(24, 2, 64) * 512
     assert tele.model_desc
     with pytest.raises(dataclasses.FrozenInstanceError):
         tele.n_ctx = 1  # type: ignore[misc]

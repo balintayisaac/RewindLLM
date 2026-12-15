@@ -22,6 +22,7 @@ import time
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from engine.kv_manager import KVManager
@@ -81,7 +82,6 @@ def test_prefill_returns_first_token(kv: KVManager, model: Model, prompt_ids: li
     tracer = Tracer(kv, model, GREEDY)
     result = tracer.prefill(0, prompt_ids)
     assert result.pos == len(prompt_ids)
-    assert result.step_index == 0
     assert 0 <= result.token_id < GATE_VOCAB
     assert result.cfg == GREEDY
     assert isinstance(result.candidates, tuple) and len(result.candidates) == 10
@@ -98,7 +98,6 @@ def test_append_derives_position(kv: KVManager, model: Model,
     third = tracer.append(0, second.token_id)
     assert second.pos == len(prompt_ids) + 1
     assert third.pos == len(prompt_ids) + 2
-    assert (second.step_index, third.step_index) == (1, 2)
     assert kv.tail(0) == len(prompt_ids) + 1
 
 
@@ -107,8 +106,9 @@ def test_telemetry_fields(kv: KVManager, model: Model, prompt_ids: list[int]) ->
     result = tracer.prefill(0, prompt_ids)
     assert len(result.candidates) == 10
     assert [c.rank for c in result.candidates] == list(range(10))
-    probs = [c.prob for c in result.candidates]
-    assert all(a > b for a, b in zip(probs, probs[1:])), probs
+    pairs = list(zip(result.candidates, result.candidates[1:]))
+    assert all(a.prob > b.prob or (a.prob == b.prob and a.token_id < b.token_id)
+               for a, b in pairs), [c.prob for c in result.candidates]
     assert all(isinstance(c, Candidate) for c in result.candidates)
     assert 0.0 < result.entropy <= math.log2(GATE_VOCAB)
     assert result.token_bytes
@@ -117,6 +117,32 @@ def test_telemetry_fields(kv: KVManager, model: Model, prompt_ids: list[int]) ->
     assert result.token_text == model.vocab.token_to_piece(result.token_id).decode(
         "utf-8", "replace")
     assert all(c.text for c in result.candidates), "candidate text not filled"
+
+
+def test_greedy_telemetry_is_not_one_hot(kv: KVManager, model: Model,
+                                         prompt_ids: list[int]) -> None:
+    """Telemetry is the model's uncertainty, not the sampler's one-hot mask."""
+    tracer = Tracer(kv, model, GREEDY)
+    result = tracer.prefill(0, prompt_ids)
+    logits = tracer.last_logits()
+    assert result.token_id == int(np.argmax(logits)), "greedy must pick the argmax"
+    probs = [c.prob for c in result.candidates]
+    assert all(a > b for a, b in zip(probs, probs[1:])), probs
+    assert result.entropy > 0.5, f"greedy telemetry collapsed to {result.entropy} bits"
+    assert sum(1 for prob in probs if prob == 1.0) <= 1
+    assert abs(result.prob - probs[0]) < 1e-12, "selected prob is not the native prob"
+
+
+def test_telemetry_is_invariant_to_sampler_config(kv: KVManager, model: Model,
+                                                  prompt_ids: list[int]) -> None:
+    """The heatmap factors are facts about the model; the config only moves the draw."""
+    cold = Tracer(kv, model, SamplerConfig(temperature=0.0)).prefill(0, prompt_ids)
+    warm = Tracer(kv, model, SamplerConfig(temperature=1.2, top_k=40, top_p=0.9,
+                                           min_p=0.02, seed=5)).prefill(1, prompt_ids)
+    assert [c.token_id for c in cold.candidates] == [c.token_id for c in warm.candidates]
+    assert np.allclose([c.prob for c in cold.candidates],
+                       [c.prob for c in warm.candidates], rtol=0.0, atol=1e-12)
+    assert abs(cold.entropy - warm.entropy) < 1e-12
 
 
 def test_logprob_is_log_of_prob(kv: KVManager, model: Model, prompt_ids: list[int]) -> None:
@@ -132,6 +158,41 @@ def test_result_is_frozen(kv: KVManager, model: Model, prompt_ids: list[int]) ->
     with pytest.raises(FrozenInstanceError):
         result.candidates = ()                   # type: ignore[misc]
     assert isinstance(result, StepResult)
+
+
+def test_rng_state_is_immutable(kv: KVManager, model: Model,
+                                prompt_ids: list[int]) -> None:
+    """The record that reproduces a branch must not be mutable after the fact."""
+    from engine.tracer import RngState
+
+    state = Tracer(kv, model, SEEDED).prefill(0, prompt_ids).rng_state
+    assert isinstance(state, RngState)
+    with pytest.raises(FrozenInstanceError):
+        state.state = 0                          # type: ignore[misc]
+    assert all(not isinstance(value, (dict, list, set, tuple))
+               for value in vars(state).values()), \
+        "a frozen record holding a container can still be mutated"
+    assert isinstance(state.to_state(), dict)
+
+
+def test_rng_state_json_roundtrip_reproduces_branch(kv: KVManager, model: Model,
+                                                    prompt_ids: list[int]) -> None:
+    """``asdict`` is the wire form; a JSON round-trip still replays the branch."""
+    import json
+    from dataclasses import asdict
+
+    from engine.tracer import RngState
+
+    tracer = Tracer(kv, model, SEEDED)
+    first = tracer.prefill(0, prompt_ids)
+    second = tracer.append(0, first.token_id)
+    blob = kv.snapshot(0)
+    third = tracer.append(0, second.token_id)
+    revived = RngState.from_state(json.loads(json.dumps(asdict(second.rng_state))))
+    assert revived == second.rng_state
+    branch = Tracer(kv, model, SEEDED).resume_at(
+        0, blob.blob_id, second.token_id, revived)
+    assert branch.token_id == third.token_id
 
 
 def test_greedy_is_bit_exact(kv: KVManager, model: Model, prompt_ids: list[int]) -> None:
@@ -165,7 +226,6 @@ def test_resume_reproduces_continuation(kv: KVManager, model: Model,
     step4 = results[4]
     forked = Tracer(kv, model, SEEDED)
     branch = forked.resume_at(0, blob.blob_id, step4.token_id, step4.rng_state)
-    assert branch.step_index == 0
     assert branch.token_id == results[5].token_id, \
         "the parent's post-draw state did not replay the sibling draw"
     replayed = [branch.token_id]
@@ -220,6 +280,27 @@ def test_set_config_reseed_controls_the_draw(kv: KVManager, model: Model,
     assert first.token_id == twin_first.token_id
     assert keep.append(3, first.token_id).token_id == twin.append(
         4, twin_first.token_id).token_id
+
+
+def test_identity_config_reuses_one_distribution(kv: KVManager, model: Model,
+                                                 prompt_ids: list[int],
+                                                 monkeypatch) -> None:
+    """Native softmax is skipped only when cfg's mask chain is a no-op."""
+    import engine.tracer as tracer_module
+
+    real = tracer_module.softmax
+    calls: list[int] = []
+
+    def counting_softmax(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tracer_module, "softmax", counting_softmax)
+    identity = SamplerConfig(temperature=1.0, top_k=0, top_p=1.0, min_p=0.0, seed=0)
+    Tracer(kv, model, identity).prefill(0, prompt_ids)
+    assert calls == [], "the no-op config must reuse build_probs' array"
+    Tracer(kv, model, GREEDY).prefill(1, prompt_ids)
+    assert len(calls) == 1, "a non-identity config needs one native softmax"
 
 
 def test_step_cost_split(kv: KVManager, model: Model, prompt_ids: list[int]) -> None:

@@ -246,27 +246,39 @@ Blob ids must identify cells, not just a location: `blob_id` keys on `(seq_id, e
   ```python
   class BlobGone(RuntimeError): ...        # node's KV was evicted: caller must recompute or fork elsewhere
   @dataclass(frozen=True)
+  class RngState: bit_generator: str; state: int; inc: int
+                  has_uint32: int = 0; uinteger: int = 0
+                  to_state() -> dict            # shape np.random.Generator.bit_generator.state wants
+                  from_state(d: dict) -> RngState
+  @dataclass(frozen=True)
   class StepResult: token_id: int; token_text: str; token_bytes: bytes
-                    step_index: int      # 0-based generated-token ordinal
                     pos: int             # position the NEXT token will occupy
-                    logit: float; prob: float; logprob: float
-                    candidates: tuple[Candidate, ...]   # top-10 from the SAME probs array
-                    entropy: float                     # base-2 over the FULL vocab
-                    rng_state: dict                    # PCG64 state AFTER the draw
+                    logit: float; prob: float; logprob: float   # NATIVE: softmax(logits, T=1)
+                    candidates: tuple[Candidate, ...]   # top-10 by raw logit, native probs
+                    entropy: float       # base-2 over the NATIVE distribution
+                    rng_state: RngState  # frozen, post-draw
                     cfg: SamplerConfig
   class Tracer(kv: KVManager, model: Model, cfg: SamplerConfig):   # NO ctx parameter
       set_config(cfg: SamplerConfig, reseed: bool = True) -> None
       prefill(seq_id: int, tokens: list[int]) -> StepResult
       append(seq_id: int, token_id: int) -> StepResult       # pos DERIVED from kv.tail(), never passed
-      resume_at(seq_id: int, blob_id: str, forced_token_id: int, rng_state: dict) -> StepResult
+      resume_at(seq_id: int, blob_id: str, forced_token_id: int, rng_state: RngState) -> StepResult
       last_logits() -> np.ndarray
   ```
-  `StepResult` carries **no ndarray**: a frozen dataclass holding a buffer is not frozen. One `build_probs` per step feeds sampling, candidates and entropy together — no second softmax, no recomputation. `rng_state` is post-draw, so resuming at a node reproduces every subsequent token.
+  `StepResult` carries **no ndarray**: a frozen dataclass holding a buffer is not frozen, and a frozen
+  result holding a mutable `dict` is no better — hence `RngState`. **No `step_index`:** a counter that
+  resets on `prefill`/`resume_at` cannot be a branch ordinal (it produced 0,1,2 for two sequences'
+  first two steps); the tree derives `parent.step_index + 1` from the DAG it actually owns.
+  **Two distributions, not one:** telemetry comes from the native `softmax(logits, T=1)` so it is
+  invariant to `cfg`, and sampling from `build_probs(cfg)`. Deriving telemetry from the sampler's
+  post-mask support made greedy steps report `entropy = 0.0` and `candidates = [1.0, 0.0, …]`, which
+  is the opposite of a useful uncertainty heatmap. Reuse one array for both only when `cfg` is a
+  no-op (`temperature==1, top_k==0, top_p==1, min_p==0`).
   Position rule: `prefill` decodes `tokens` at `0..n-1`; the returned `StepResult.pos` is `n` and its token is the token *chosen to be decoded at* `n`. `append(seq, token_id)` takes `pos = kv.tail(seq) + 1`, decodes that token there, and returns the next decision with `pos + 1`.
 
-- [ ] **Step 1: Failing tests** — `test_prefill_returns_first_token` (pos == len(prompt)), `test_append_increments_pos`, `test_telemetry_fields` (10 candidates sorted, entropy within `[0, log2(151936)]`, `token_bytes` non-empty, `token_text` matches `token_to_piece`), `test_logprob_is_log_of_prob`, `test_resume_reproduces_continuation` (snapshot at step 4, continue to 8, `resume_at` with the step-4 `rng_state` and the step-5 token, then `append` to 8 gives identical ids), `test_blob_gone_raises`, `test_result_is_frozen`, `test_tracer_exposes_no_context`.
+- [ ] **Step 1: Failing tests** — `test_prefill_returns_first_token` (pos == len(prompt)), `test_append_increments_pos`, `test_telemetry_fields` (10 candidates strictly descending by prob with ties broken by lowest id, entropy within `[0, log2(151936)]`, `token_bytes` non-empty, `token_text` matches `token_to_piece`), `test_greedy_telemetry_is_not_one_hot` (at `temperature=0`: entropy `> 0.5` bits, not one-hot, selected token is the native argmax), `test_telemetry_is_invariant_to_sampler_config` (same prefix at `temperature=0` vs `1.2` → candidates and entropy equal to 1e-12), `test_rng_state_is_immutable`, `test_logprob_is_log_of_prob`, `test_resume_reproduces_continuation` (snapshot at step 4, continue to 8, `resume_at` with the step-4 `rng_state` and the step-5 token, then `append` to 8 gives identical ids), `test_blob_gone_raises`, `test_result_is_frozen`, `test_tracer_exposes_no_context`.
 - [ ] **Step 2: Run** — FAIL.
-- [ ] **Step 3: Implement** the loop. `StepResult` keeps no raw row — `kv.last_logits()` is the only accessor, and one `build_probs` per step feeds sampling, candidates and entropy together.
+- [ ] **Step 3: Implement** the loop. `StepResult` keeps no raw row — `kv.last_logits()` is the only accessor. Two distributions per step: native `softmax(row, 1.0)` feeds candidates/entropy/`prob`, and `build_probs(row, cfg)` feeds the draw — with a single array reused only when `cfg` is a no-op.
 - [ ] **Step 4: Run** — PASS.
 - [ ] **Step 5: Commit** — `feat(engine): token-by-token tracer with telemetry`.
 

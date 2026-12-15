@@ -175,23 +175,32 @@ class SamplerConfig:
 class TokenNode:
     node_id: str            # "n0007" — stable, ordering-friendly
     parent_id: str | None
-    step_index: int         # 0-based position in its own branch
+    step_index: int         # 0-based ordinal WITHIN its branch, always parent.step_index + 1
     pos: int                # absolute KV position of this token
     token_id: int
     token_text: str         # detokenised piece (exact bytes, see §7.3)
     token_bytes: bytes
     logit: float            # raw logit of the chosen token
-    prob: float             # post-softmax probability actually used
+    prob: float             # NATIVE post-softmax probability, softmax(logits, T=1)
     logprob: float          # log(prob)
-    top_candidates: list[Candidate]   # 10 entries: id, text, logit, prob, logprob
-    entropy: float          # bits, H = -Σ p_i log2 p_i over the *sampling* support
+    top_candidates: list[Candidate]   # 10 entries by raw logit: id, text, logit, prob, logprob
+    entropy: float          # bits, H = -Σ p_i log2 p_i over the NATIVE distribution
     kv_snapshot_ref: str | None       # blob id, None if this node has no durable snapshot
     sampler_config: SamplerConfig
-    rng_state: dict         # PCG64 state *after* the draw
+    rng_state: RngState     # frozen PCG64 state *after* the draw
     seq_id: int | None      # live seq currently holding this node's KV (None if evicted)
     created_ms: float
     restore_ms: float | None
 ```
+
+**Telemetry is about the model, not the sampler.** `prob`, `logprob`, `top_candidates` and `entropy`
+are all computed from `softmax(logits, T=1)` with no top-k/top-p/min-p masking, so they are invariant
+to `sampler_config`. The first version derived them from the sampler's post-mask distribution, which
+made every greedy token report `entropy = 0.0` and `candidates = [1.0, 0.0, …]` — a heatmap that says
+"maximally certain" exactly when the user configured determinism, and a fork menu offering nine
+zero-probability alternatives. The effective sampling probability is not stored because it is
+exactly reconstructible from `prob` + `sampler_config` + `rng_state`.
+
 
 `SessionTree` is a plain dict `node_id -> TokenNode` plus `children: dict[str, list[str]]`, with
 `active_node_id` marking the tail of the visible path and an append-only `events` log. It exposes

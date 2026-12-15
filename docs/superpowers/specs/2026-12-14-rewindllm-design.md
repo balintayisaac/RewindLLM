@@ -50,6 +50,9 @@ All numbers below were measured on this machine today: `syntara-draft-0.5b-q8_0.
 | Model load | 381–529 ms |
 | Compute buffer, n_ubatch 64 vs 512 | **37.3 MiB** vs 298.5 MiB |
 | Python-level argmax cost | **~140 ms/token** (a trap — see §7.1) |
+| One token step, end to end | **56 ms** = 46 ms forward pass + **9.7 ms** telemetry+sampling |
+| Telemetry split (vocab 151,936) | native softmax **1.9 ms**, `build_probs` **4.1 ms**, `sample` **0.5 ms** |
+| Sampler `build_probs`, greedy | **0.31 ms** (short-circuits to one-hot; telemetry still pays the 1.9 ms softmax) |
 
 **The important negative result:** `llama_state_seq_get_data` stores KV cells only, *not* the logits
 buffer. Resuming from a blob therefore needs one forward pass over the last token to repopulate

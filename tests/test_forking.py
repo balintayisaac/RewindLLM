@@ -50,8 +50,11 @@ def rig(model: Model, tmp_path: Path):
     pool = SeqPool(4, ctx)
     kv = KVManager(ctx, pool=pool, budget_bytes=BUDGET, spill_dir=tmp_path / "snap")
     tracer = Tracer(kv, model, CFG)
+    # Header-only state of a never-decoded sequence: a real reference, not the
+    # 588 + 4·n_seq_max + 12·n arithmetic.
+    pristine = ctx.seq_get_data(ctx.n_seq_max - 1)
     try:
-        yield ctx, kv, pool, tracer
+        yield ctx, kv, pool, tracer, pristine
     finally:
         kv.close()          # closes the context exactly once
         ctx.close()         # idempotent
@@ -75,7 +78,7 @@ def _rss_bytes() -> int:
 
 
 def test_three_forks_are_independent(rig, model: Model, prompt_ids: list[int]) -> None:
-    ctx, kv, pool, tracer = rig
+    ctx, kv, pool, tracer, pristine = rig
     assert ctx.n_ctx // ctx.n_seq_max == 512, "the gate needs 512 cells per sequence"
     assert ctx.seq_get_size(ctx.n_seq_max - 1) < 100   # untouched slot, header only
     tree = SessionTree("gate2", prompt_ids)
@@ -153,6 +156,10 @@ def test_three_forks_are_independent(rig, model: Model, prompt_ids: list[int]) -
 
     kv.seq_rm(leases[0], 0)
     assert kv.tail(leases[0]) is None, "the wipe did not empty branch A's lease"
+    after_wipe = ctx.seq_get_data(leases[0])
+    assert after_wipe == pristine, (
+        f"seq_rm left {len(after_wipe)} B in the lease, a pristine sequence is "
+        f"{len(pristine)} B: the cells were not actually removed")
     kv.restore_by_id(leases[0], last_a.kv_blob_id)
     kv.decode(leases[0], [last_a.token_id], last_a.pos)
     rebuilt = kv.last_logits()
@@ -199,22 +206,34 @@ def test_fork_release_cycles_do_not_leak(rig, prompt_ids: list[int]) -> None:
     A leak would come from keeping per-fork cells/blobs (a missed release or a
     snapshot inside the cycle); each iteration restores the same parent blob.
     """
-    _ctx, kv, pool, tracer = rig
+    _ctx, kv, pool, tracer, _pristine = rig
     parent_seq = pool.acquire()
     result = tracer.prefill(parent_seq, prompt_ids)
     for _ in range(N_PARENT_DECISIONS - 1):
         result = tracer.append(parent_seq, result.token_id)
     parent_blob = kv.snapshot(parent_seq)
 
+    before_stats = kv.stats()
     gc.collect()
-    before = _rss_bytes()
+    start = _rss_bytes()
+    peak = start
     for _ in range(20):
         lease = pool.acquire()
         kv.fork_from_blob(lease, parent_blob)
         pool.release(lease)
+        peak = max(peak, _rss_bytes())      # a net check would miss a transient spike
     gc.collect()
-    after = _rss_bytes()
-    delta = after - before
-    print(f"\nVmRSS: {before / 2**20:.1f} MiB -> {after / 2**20:.1f} MiB "
-          f"(delta {delta / 2**20:.2f} MiB)")
-    assert delta < 40 * 2**20, f"fork/release cycles leaked {delta / 2**20:.1f} MiB"
+    final = _rss_bytes()
+    print(f"\nVmRSS: start {start / 2**20:.1f} MiB, peak {peak / 2**20:.1f} MiB "
+          f"(peak-start {(peak - start) / 2**20:.2f} MiB), final {final / 2**20:.1f} MiB "
+          f"(net {(final - start) / 2**20:+.2f} MiB)")
+    assert peak - start < 40 * 2**20, \
+        f"fork/release cycles peaked {((peak - start) / 2**20):.1f} MiB above the start"
+
+    after_stats = kv.stats()
+    referenced = [kv.get(blob_id) for blob_id in (parent_blob.blob_id,)]
+    raw_sum = sum(blob.raw_bytes for blob in referenced)
+    print(f"stats before={before_stats} after={after_stats}; raw sum={raw_sum}")
+    assert after_stats.count == before_stats.count == 1, "the fork/release loop leaked blobs"
+    assert after_stats.live_bytes + after_stats.disk_bytes == raw_sum
+    assert after_stats.live_bytes <= BUDGET

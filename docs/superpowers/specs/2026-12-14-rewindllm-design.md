@@ -361,7 +361,7 @@ WebSocket `/sessions/{id}/stream` — client ops: `start`, `pause`, `step`, `res
 |---|---|---|
 | 0 | `tests/test_abi.py` | struct sizes match a gcc probe |
 | — | `tests/test_sampler.py` | synthetic distributions, temp→0 == argmax, top-p cuts tail, entropy of uniform == log2(n), reseeded draw identical |
-| 1 | `tests/test_determinism.py` | 50 tokens, snapshot at 20, restore, 30 tokens identical **and logits bitwise identical**, `kv_ms < 15` |
+| 1 | `tests/test_determinism.py` | 50 tokens, snapshot at 20, **`seq_rm(0,0)` so the sequence is empty**, restore, 30 tokens identical **and logits bitwise identical**, `kv_ms < 15`; plus a corrupted-blob test and a literal golden id list |
 | 2 | `tests/test_forking.py` | fork at token 10 into 3 candidates → 3 distinct continuations, parent bitwise unchanged, snapshot accounting balanced, RSS growth bounded |
 | 3 | `tests/test_ws_client.py` | real uvicorn + `websockets` client: step 5, pause mid-stream, fork, tree updates |
 | 4 | browser smoke | server + UI, pause mid-sentence, force a low-probability token, branch renders |
@@ -378,6 +378,14 @@ before `tests/test_determinism.py` was written, at 50- and 120-token horizons, g
 | 30 replay | T=0.8 seeded | yes | yes | **0** | 0.161 / 0.207 ms | 220.8 ms |
 | 100 replay | greedy | yes | yes | **0** | 0.160 / 0.172 ms | 39.1 ms |
 | 100 replay | T=0.8 seeded | yes | yes | **0** | 0.181 / 1.316 ms | 69.5 ms |
+
+**A gate is only a gate if it can fail.** The first version of `test_replay_is_bit_identical` restored into
+the same sequence that still held the cells, so deleting `seq_set_data` from `restore` — the round-1 silent
+no-op — left both parametrizations green. The gate now empties the sequence (`seq_rm(0,0)`, `tail is None`)
+before the timed restore, and a companion test XORs 4 KB of a blob payload past the state header (so the
+length check still passes) and asserts the logit comparison differs on all 151,936 entries. The greedy
+reference ids are asserted as literals, because a determinism test that only compares two fresh tracers
+certifies *any* deterministic model.
 
 The KV portion clears the `<15 ms` target by ~80× at worst; the rebuild varies with machine load
 (39–221 ms) and is reported separately. The 120-token restore is not slower than the 50-token one,

@@ -244,21 +244,29 @@ Blob ids must identify cells, not just a location: `blob_id` keys on `(seq_id, e
 - **The tracer never calls `ctx.decode`/`ctx.seq_rm` directly** — `KVManager.decode`/`seq_rm` are the only mutation paths, because the manager's `revision` and `tail` accounting is what makes blob ids name cells. Constructing a `Context` and handing it to both is fine; bypassing the manager is a bug that will resurface as a stale snapshot in Phase 2.
 - Produces:
   ```python
+  class BlobGone(RuntimeError): ...        # node's KV was evicted: caller must recompute or fork elsewhere
   @dataclass(frozen=True)
-  class StepResult: token_id: int; token_text: str; token_bytes: bytes; pos: int
+  class StepResult: token_id: int; token_text: str; token_bytes: bytes
+                    step_index: int      # 0-based generated-token ordinal
+                    pos: int             # position the NEXT token will occupy
                     logit: float; prob: float; logprob: float
-                    candidates: list[Candidate]; entropy: float; rng_state: dict; logits: np.ndarray
-  class Tracer(model, ctx, kv, cfg: SamplerConfig):
+                    candidates: tuple[Candidate, ...]   # top-10 from the SAME probs array
+                    entropy: float                     # base-2 over the FULL vocab
+                    rng_state: dict                    # PCG64 state AFTER the draw
+                    cfg: SamplerConfig
+  class Tracer(kv: KVManager, model: Model, cfg: SamplerConfig):   # NO ctx parameter
       set_config(cfg: SamplerConfig, reseed: bool = True) -> None
-      prefill(tokens: list[int], seq_id: int) -> StepResult      # decode prompt, sample token at pos=len(tokens)-1+1 rule below
-      append(seq_id: int, token_id: int, pos: int) -> StepResult # decode token at pos, sample the next
-      rebuild_logits(seq_id: int, token_id: int, pos: int) -> np.ndarray
+      prefill(seq_id: int, tokens: list[int]) -> StepResult
+      append(seq_id: int, token_id: int) -> StepResult       # pos DERIVED from kv.tail(), never passed
+      resume_at(seq_id: int, blob_id: str, forced_token_id: int, rng_state: dict) -> StepResult
+      last_logits() -> np.ndarray
   ```
-  Position rule: `prefill` decodes `tokens` at `0..n-1`; the returned `StepResult.pos` is `n` and its token is the token *chosen to be decoded at* `n`. `append(seq, token_id, pos)` decodes that token at `pos` and returns the next decision with `pos+1`.
+  `StepResult` carries **no ndarray**: a frozen dataclass holding a buffer is not frozen. One `build_probs` per step feeds sampling, candidates and entropy together — no second softmax, no recomputation. `rng_state` is post-draw, so resuming at a node reproduces every subsequent token.
+  Position rule: `prefill` decodes `tokens` at `0..n-1`; the returned `StepResult.pos` is `n` and its token is the token *chosen to be decoded at* `n`. `append(seq, token_id)` takes `pos = kv.tail(seq) + 1`, decodes that token there, and returns the next decision with `pos + 1`.
 
-- [ ] **Step 1: Failing tests** — `test_prefill_returns_first_token` (pos == len(prompt)), `test_append_increments_pos`, `test_telemetry_fields` (10 candidates sorted, entropy within `[0, log2(151936)]`, `token_bytes` non-empty, `token_text` matches `token_to_piece`), `test_logprob_matches_log_of_prob`, `test_rebuild_logits_bitwise` (after snapshot/restore, rebuilt logits `np.array_equal` the recorded row).
+- [ ] **Step 1: Failing tests** — `test_prefill_returns_first_token` (pos == len(prompt)), `test_append_increments_pos`, `test_telemetry_fields` (10 candidates sorted, entropy within `[0, log2(151936)]`, `token_bytes` non-empty, `token_text` matches `token_to_piece`), `test_logprob_is_log_of_prob`, `test_resume_reproduces_continuation` (snapshot at step 4, continue to 8, `resume_at` with the step-4 `rng_state` and the step-5 token, then `append` to 8 gives identical ids), `test_blob_gone_raises`, `test_result_is_frozen`, `test_tracer_exposes_no_context`.
 - [ ] **Step 2: Run** — FAIL.
-- [ ] **Step 3: Implement** the loop; keep `logits` on `StepResult` as the raw float32 row (tests use it; the actor strips it before the wire).
+- [ ] **Step 3: Implement** the loop. `StepResult` keeps no raw row — `kv.last_logits()` is the only accessor, and one `build_probs` per step feeds sampling, candidates and entropy together.
 - [ ] **Step 4: Run** — PASS.
 - [ ] **Step 5: Commit** — `feat(engine): token-by-token tracer with telemetry`.
 

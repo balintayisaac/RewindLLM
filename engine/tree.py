@@ -19,7 +19,11 @@ Forking (``fork_branch``): the parent node's ``kv_blob_id`` is restored through
 ``fork_from_blob`` and an occupied destination fails before any C call. The
 child node records the draw that follows the forced token; the forced token is
 the child's last decoded cell (the child blob's ``upto_pos`` equals
-``parent.pos``), and ``child.pos == parent.pos + 1``.
+``parent.pos``), and ``child.pos == parent.pos + 1``. That cell is in the KV but
+is **not** a node: ``child.forced_token_id`` is how a consumer sees it, and the
+token sequence of a branch is the path's ids with that id substituted at the
+parent's position. The forced token was never sampled, so no ``prob``/``entropy``
+is attached to it — read the parent node's ``candidates`` for that.
 """
 from __future__ import annotations
 
@@ -53,6 +57,10 @@ class TokenNode:
     cfg: SamplerConfig
     kv_blob_id: str | None   # None == no durable KV (never snapshotted, or evicted)
     created_ms: float        # wall-clock epoch milliseconds
+    # Set only on the first node after a forced token (a fork): it is the id that
+    # was decoded at the parent's position. It was never sampled, so it has no
+    # prob/entropy of its own — read the parent's ``candidates`` for that.
+    forced_token_id: int | None = None
 
 
 class SessionTree:
@@ -67,8 +75,14 @@ class SessionTree:
         self._next_id = 1
 
     def add_node(self, parent_id: str | None, result: StepResult,
-                 blob_id: str | None) -> TokenNode:
-        """Record ``result`` under its parent; ``step_index`` is derived, never passed."""
+                 blob_id: str | None,
+                 forced_token_id: int | None = None) -> TokenNode:
+        """Record ``result`` under its parent; ``step_index`` is derived, never passed.
+
+        ``forced_token_id`` is set only by a fork: the token that was decoded at
+        the parent's position and is therefore in the child's KV but is not a
+        node of its own.
+        """
         step_index = 0
         if parent_id is not None:
             step_index = self.get(parent_id).step_index + 1
@@ -89,6 +103,7 @@ class SessionTree:
             cfg=result.cfg,
             kv_blob_id=blob_id,
             created_ms=time.time() * 1000.0,
+            forced_token_id=forced_token_id,
         )
         self._next_id += 1
         self._nodes[node.node_id] = node
@@ -154,6 +169,7 @@ class SessionTree:
             "cfg": asdict(node.cfg),
             "kv_blob_id": node.kv_blob_id,
             "created_ms": node.created_ms,
+            "forced_token_id": node.forced_token_id,
         }
 
     def __len__(self) -> int:
@@ -169,6 +185,10 @@ def fork_branch(tree: SessionTree, kv: KVManager, tracer: Tracer, seq_id: int,
     otherwise the tracer keeps its config and the node's post-draw ``rng_state``
     is used. The parent node, its blob and its sequence are never modified: the
     tree is updated only after ``resume_at`` and the child snapshot succeed.
+
+    The returned child records ``forced_token_id``; that token is the child's
+    last KV cell (at ``parent.pos``) and has no telemetry of its own — the
+    parent's ``candidates`` describe it.
     """
     node = tree.get(node_id)
     if node.kv_blob_id is None:
@@ -184,6 +204,6 @@ def fork_branch(tree: SessionTree, kv: KVManager, tracer: Tracer, seq_id: int,
     # occupied destination raises before any C call and this branch stays intact.
     result = tracer.resume_at(seq_id, node.kv_blob_id, forced_token_id, start)
     blob = kv.snapshot(seq_id)
-    child = tree.add_node(node_id, result, blob.blob_id)
+    child = tree.add_node(node_id, result, blob.blob_id, forced_token_id=forced_token_id)
     tree.set_active(child.node_id)
     return child

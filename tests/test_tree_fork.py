@@ -121,6 +121,82 @@ def test_fork_needs_a_fresh_lease(rig, prompt_ids: list[int]) -> None:
     assert kv.tail(occupied) == occupied_tail
 
 
+def _branch_tokens(tree: SessionTree, node_id: str) -> list[int]:
+    """Token ids the branch's KV holds, root-first.
+
+    A fork child's forced token occupies its *parent's* position in the child's
+    blob, so it supersedes the parent node's own token there. Nothing is
+    inserted: the forced token is a KV cell, not a node.
+    """
+    path = tree.path_to(node_id)
+    tokens = [node.token_id for node in path]
+    for index, node in enumerate(path):
+        if index and node.forced_token_id is not None:
+            tokens[index - 1] = node.forced_token_id
+    return tokens
+
+
+def test_forced_token_recorded_on_child(rig, prompt_ids: list[int]) -> None:
+    _ctx, kv, pool, tracer = rig
+    tree = SessionTree("forced", prompt_ids)
+    parent = _grow(tree, tracer, kv, pool.acquire(), prompt_ids)
+    assert parent.forced_token_id is None, "ordinary generation must not set the field"
+    forced = parent.candidates[0].token_id
+    child = fork_branch(tree, kv, tracer, pool.acquire(), parent.node_id, forced)
+    assert child.forced_token_id == forced
+
+
+def test_branch_token_sequence_is_reconstructable(rig, prompt_ids: list[int]) -> None:
+    _ctx, kv, pool, tracer = rig
+    tree = SessionTree("reconstruct", prompt_ids)
+    parent = _grow(tree, tracer, kv, pool.acquire(), prompt_ids)
+    candidates = parent.candidates
+    parent_tokens = [node.token_id for node in tree.path_to(parent.node_id)]
+    first = fork_branch(tree, kv, tracer, pool.acquire(), parent.node_id,
+                        candidates[1].token_id)
+    second = fork_branch(tree, kv, tracer, pool.acquire(), parent.node_id,
+                         candidates[2].token_id)
+    path_a, path_b = _branch_tokens(tree, first.node_id), _branch_tokens(tree, second.node_id)
+    print(f"\nparent candidates: {[c.token_id for c in candidates[:3]]}")
+    print(f"parent path:       {parent_tokens}")
+    print(f"reconstructed A:   {path_a}")
+    print(f"reconstructed B:   {path_b}")
+    assert len(path_a) == len(path_b) == len(parent_tokens) + 1
+    assert path_a[:-2] == path_b[:-2] == parent_tokens[:-1], "shared prefix changed"
+    assert path_a[-2] == candidates[1].token_id
+    assert path_b[-2] == candidates[2].token_id
+    assert path_a[-2] != path_b[-2], "the forced position does not differ"
+    # each branch differs from the parent's own token sequence only at the forced
+    # position (the child's own draw is the only other new token)
+    for path, forced in ((path_a, candidates[1].token_id),
+                         (path_b, candidates[2].token_id)):
+        prefix = path[:len(parent_tokens)]
+        differing = [i for i in range(len(parent_tokens)) if prefix[i] != parent_tokens[i]]
+        assert differing == [len(parent_tokens) - 1], differing
+        assert prefix[-1] == forced
+    assert first.forced_token_id == candidates[1].token_id
+    assert second.forced_token_id == candidates[2].token_id
+
+
+def test_forced_token_is_a_candidate_of_the_parent(rig, prompt_ids: list[int]) -> None:
+    _ctx, kv, pool, tracer = rig
+    tree = SessionTree("candidate", prompt_ids)
+    parent = _grow(tree, tracer, kv, pool.acquire(), prompt_ids)
+    offered = {candidate.token_id for candidate in parent.candidates}
+    forced = parent.candidates[2].token_id
+    assert forced in offered
+    child = fork_branch(tree, kv, tracer, pool.acquire(), parent.node_id, forced)
+    assert child.forced_token_id == forced
+
+    # forcing an id the UI would not offer still records it faithfully
+    outsider = 7
+    while outsider in offered:
+        outsider += 1
+    other = fork_branch(tree, kv, tracer, pool.acquire(), parent.node_id, outsider)
+    assert outsider not in offered
+    assert other.forced_token_id == outsider
+
+
 def test_fork_twice_same_forced_token_is_bit_identical(rig,
                                                        prompt_ids: list[int]) -> None:
     _ctx, kv, pool, tracer = rig

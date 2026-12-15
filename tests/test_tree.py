@@ -138,6 +138,18 @@ def test_kv_blob_id_none_is_allowed_and_survives_wire() -> None:
     assert '"kv_blob_id": null' in json.dumps(tree.to_wire())
 
 
+def test_forced_token_survives_wire() -> None:
+    tree = _tree()
+    root = tree.add_node(None, _result(1, 3), None)
+    forked = tree.add_node(root.node_id, _result(2, 4), "b1", forced_token_id=7)
+    plain = tree.add_node(root.node_id, _result(3, 4), None)
+    wire = json.loads(json.dumps(tree.to_wire()))
+    by_id = {node["node_id"]: node for node in wire["nodes"]}
+    assert by_id[forked.node_id]["forced_token_id"] == 7
+    assert by_id[plain.node_id]["forced_token_id"] is None
+    assert by_id[root.node_id]["forced_token_id"] is None
+
+
 def test_tree_holds_no_engine_object() -> None:
     """No Context/KVManager/Tracer/StepResult is stored, directly or one level down."""
     tree = _tree()

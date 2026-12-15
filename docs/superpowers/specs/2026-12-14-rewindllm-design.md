@@ -206,9 +206,9 @@ The spec's Gate 1 sets a <15 ms restore target. Measured truth, at 0.5B/Q8_0 wit
 
 | case | median | max |
 |---|---|---|
-| resident, nothing to trim | **0.068 ms** | 0.254 ms |
-| resident, trimming a 5-token surplus every call | 0.173 ms | 0.245 ms |
-| spilled (file decompressed and deleted) | 0.135 ms | 0.549 ms |
+| resident, nothing to trim | **0.066 ms** | 0.18 ms |
+| resident, trimming a 5-token surplus every call | 0.173 ms | 0.21 ms |
+| spilled (file decompressed and deleted) | 0.135 ms | 0.23 ms |
 
 So the target is met with ~200× headroom on the KV side, and the two conditions that move it are
 surplus cells to remove and whether the blob has to come back off disk. A single number would hide
@@ -301,6 +301,14 @@ Two further corollaries, both learned the hard way in review:
   and returned the real `Context`, so `kv.ctx_view().seq_rm(...)` changed cells behind the
   bookkeeping and a subsequent `snapshot` returned a stale blob. Telemetry is a frozen dataclass of
   scalars; there is no supported path to the context object at all.
+* **`close()` must be terminal.** It cleared the registry but left `_tail`/`_revision`, so a later
+  `snapshot` revived the manager, re-registered an id, and `restore_by_id` then succeeded on a blob
+  the caller had been told was gone. Once closed, every stateful method raises and every read returns
+  the empty answer; `close()` is idempotent and frees the context exactly once.
+* **Enforce the declared per-sequence capacity yourself; llama.cpp will not.** Capacity is
+  `n_ctx // n_seq_max`, and decoding one cell past it succeeded at `n_ctx` 32/64/128 (only 256
+  raised), so a blob could claim more tokens than its sequence can hold and still be restored. The
+  check belongs before the C call, in both `Context.decode` and `KVManager.decode`, and in `snapshot`.
 
 A third corollary, learned the hard way: **expose only the operations whose effect on the cache the
 bookkeeping can model.** A partial `seq_cp` is `GGML_ASSERT(is_full)` — a process abort, not an

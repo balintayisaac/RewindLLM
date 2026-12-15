@@ -19,6 +19,7 @@
 - `sizeof`/`offsetof` of every ctypes struct is asserted by a compiled probe before use.
 - Reuse one `llama_batch` per session; every `logits[i]` explicitly zeroed before decode.
 - Restore order is fixed: `seq_rm(seq, pos+1, -1)` → `set_data` → `seq_rm(seq, pos, -1)` → decode last token.
+- **Enforce `n_ctx // n_seq_max` before every decode and snapshot.** llama.cpp does not: decoding one cell past capacity succeeded at `n_ctx` 32/64/128 (only 256 raised), so a blob could claim more tokens than its sequence can hold. The manager and `Context` both check; ``close()`` is terminal and every stateful method raises afterwards.
 - **`n_ctx = n_seq_max × max_tokens_per_branch`, always.** A sequence only reaches `n_ctx / n_seq_max` cells (measured: 1024/4 → 256, 2048/8 → 256, 1024/1 → 1024); the cache is partitioned, not shared. The old defaults `n_ctx=1024, n_seq_max=8` gave each branch 128 tokens and failed with a bare `llama_decode -1`. Use `n_ctx=2048, n_seq_max=3` for a 512-token branch cap on this box.
 - Snapshot budget 512 MB, spill dir `.rewind/snapshots`, LZ4 level 1.
 - `n_batch=64`, `n_ubatch=64`, `n_threads=4` are the defaults for this box.

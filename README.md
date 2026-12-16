@@ -176,7 +176,19 @@ reuse path needs a test that first destroys the state it claims to restore. Read
 make setup && make llama && make model
 make test        # ~100 s
 make test-all    # includes the slow 4096-token gate
+make bench       # re-measure the rewind/snapshot table above on your machine
 make ui-dev      # frontend on :5173, proxying /api to :8000
+```
+
+Two things are measured rather than asserted: the performance table and the demo GIF. Both come
+from scripts in `scripts/` that drive the real app, and both fail loudly instead of producing a
+plausible-looking artifact — `make bench` wipes the sequence before every restore, and
+`make e2e` exits non-zero if the forced branch does not render.
+
+```bash
+make demo                          # build the UI and serve everything on :8000
+make e2e                           # Gate 4: a real browser pauses, forks, and checks the DAG
+make gif                           # re-record docs/assets/demo.gif from that same run
 ```
 
 ## License

@@ -3,7 +3,7 @@ UV ?= uv
 HOST ?= 127.0.0.1
 PORT ?= 8000
 
-.PHONY: help setup all llama model test test-all bench dev ui-install ui-build demo clean
+.PHONY: help setup all llama model test test-all bench dev e2e gif ui-install ui-dev ui-build demo clean
 
 help:
 	@echo "make all        setup + pinned llama.cpp + gate model + UI build (first run)"
@@ -12,11 +12,13 @@ help:
 	@echo "make model      fetch the test GGUF (~644 MB, sha256-checked)"
 	@echo "make test       run the suite without the slow gates (default)"
 	@echo "make test-all   run everything, including the slow 4096-token gate"
-	@echo "make bench      print the snapshot/restore latency table"
+	@echo "make bench      print the snapshot/restore latency table (needs the model)"
 	@echo "make dev        run the API server on $(HOST):$(PORT)"
 	@echo "make ui-install npm install for ui/"
 	@echo "make ui-dev     run the Vite dev server (proxies /api to :8000)"
 	@echo "make ui-build   typecheck + build the UI into ui/dist"
+	@echo "make e2e        Gate 4 in a real browser (needs make demo running + requirements-dev)"
+	@echo "make gif        re-record docs/assets/demo.gif (needs make demo running)"
 	@echo "make demo       build the UI, then serve app + API from one port"
 	@echo "make clean      remove caches and build output"
 
@@ -33,16 +35,22 @@ model:
 	bash scripts/fetch_model.sh
 
 test:
-	$(PY) -m pytest
+	TMPDIR=$(CURDIR)/.tmp $(PY) -m pytest
 
 test-all:
-	$(PY) -m pytest -o addopts="--strict-markers"
+	TMPDIR=$(CURDIR)/.tmp $(PY) -m pytest -o addopts="--strict-markers"
 
 bench:
 	$(PY) scripts/bench_restore.py
 
 dev:
 	REWINDLLM_HOST=$(HOST) REWINDLLM_PORT=$(PORT) $(PY) -m server.main
+
+e2e:
+	$(PY) scripts/e2e_gate4.py
+
+gif:
+	$(PY) scripts/record_demo.py
 
 ui-install:
 	cd ui && npm install
@@ -58,4 +66,4 @@ demo: ui-build
 	REWINDLLM_HOST=$(HOST) REWINDLLM_PORT=$(PORT) $(PY) -m server.main
 
 clean:
-	rm -rf .pytest_cache .ruff_cache engine/__pycache__ server/__pycache__ tests/__pycache__ ui/dist
+	rm -rf .pytest_cache .ruff_cache .rewind .rewind-bench engine/__pycache__ server/__pycache__ tests/__pycache__ ui/dist

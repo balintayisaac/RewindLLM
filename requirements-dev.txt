@@ -1,0 +1,4 @@
+# Dev-only: the browser gates and the demo recorder. Not needed to run the app.
+-r requirements.txt
+selenium==4.55.0
+pillow==13.0.0

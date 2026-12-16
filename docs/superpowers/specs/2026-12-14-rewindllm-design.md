@@ -547,3 +547,44 @@ while a module fixture's model is alive still runs in an asserted child process 
 Exact FastAPI dependency versions (pin after first install), the Vite plugin set beyond React and
 Tailwind, colour thresholds on the entropy scale (green < 0.8 bits, amber < 1.8, red ≥ 1.8 — tune
 against real output), and the SQLite schema's index choices.
+
+---
+
+## 15. The adoption surface, and what a trace cannot tell you
+
+The four gates close a debugger; they do not make it adoptable. The plan's Phase 5 adds the
+surface developers actually integrate with: a library (`rewindllm.Session`, synchronous on the
+caller's thread, no actor), a CLI, `rewindllm assert` for CI, a counterfactual sweep, sampler
+A/B, UI trace replay, a KV accounting panel, and an MCP server. The design constraints from §7.7
+apply unchanged — no public API hands out a live `Model`/`Context`/`KVManager`/`Tracer`, and a
+result that is frozen must be frozen all the way down.
+
+`rewindllm assert` is only trustworthy if it can tell two failures apart: *a token changed* and
+*a different model replayed the same prompt*. The first is the regression we want to report; the
+second is a false accusation. So both export formats now carry `meta.model_desc` and
+`meta.fingerprint` (the JSON payload gained a `meta` object after `schema`), and a fingerprint
+mismatch is refused **before any decode** rather than reported as a divergence.
+
+A trace is a tree wire, and it records what the engine recorded — no more. Six limits are
+deliberate and belong in any diff's documentation rather than in a clever workaround:
+
+1. **Forced tokens carry only an id.** The child node stores `forced_token_id`; its text, logit
+   and probability exist only in the parent's top-10 candidates. A forced id outside that list
+   has no recorded telemetry, so it is excluded from logit deltas instead of being invented.
+2. **A forced token's entropy is the parent's.** The distribution that contained the token is the
+   parent node's; using anything else would be fiction. Documented at the use site.
+3. **`prob` is the model's temperature-1 probability**, not the sampler's masked effective
+   probability, so a `prob` delta says nothing about sampler masking.
+4. **RNG states are post-draw.** Two forks of one node share a state and stay identical for one
+   draw per step even while their distributions and tokens diverge — `rng_diverged_at is None` is
+   correct, and the schema cannot distinguish "stream diverged" from "distribution diverged".
+5. **Sampler changes on trailing steps are invisible.** `sampler_changed` compares aligned steps
+   plus each path's config set; a config change on a step only the longer path reaches has no
+   counterpart to compare against.
+6. **A fork's forced token aligns to its parent's step**, not its own, because that is where
+   `engine.tree` substitutes it when reconstructing a branch. Without that rule two sibling forks
+   would look identical through their shared prefix and appear to diverge one step late.
+
+The general principle is the one from §7.7: a record names what happened, and an analysis refuses
+to answer beyond the record. Every "unknown" above is a `None` with a stated reason, never a
+default that looks like data.

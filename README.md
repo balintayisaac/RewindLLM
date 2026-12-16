@@ -113,8 +113,8 @@ from rewindllm import Session, trace
 
 with Session(model=".models/qwen2.5-0.5b-instruct-q8_0.gguf",
              prompt="Explain KV cache briefly.",
-             max_tokens=32) as s:
-    steps = s.run()                     # greedy by default: fast and deterministic
+             max_tokens=32, cfg={"temperature": 0}) as s:   # greedy: nothing to sample
+    steps = s.run()                     # list[TokenNode], in order
     print([(st.token_id, st.token_text) for st in steps[:4]])
     blob = s.path()[-3]                 # a node three steps back
     child = s.fork(blob.node_id, 11477) # force a token the model would not pick

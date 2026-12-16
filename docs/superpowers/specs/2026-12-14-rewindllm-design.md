@@ -336,6 +336,16 @@ trusted on position, and the fork path restores by id through this cache — the
 name cells. Corollary for testing: a test written by the author of the bug encodes the same blind spot,
 so every reuse path needs a test that first *destroys* the state it claims to restore.
 
+**A node names its lease, so switching branches must reuse it.** Gate 3 found that with
+`n_seq_max = 2` a session plus one fork fills the pool, after which `resume_to` a node on the branch
+that was forked *from* raised `seq pool exhausted` — the branch you forked from became unreachable,
+which is precisely the gesture the UI performs. The lease is not an implementation detail to be
+allocated per resume: a blob carries `seq_id` and `epoch`, so `resume_to` restores in place when that
+lease is still live in that epoch (a genuine revision bump inside one lineage) and acquires a fresh one
+only when it is not. Forking still always takes a fresh lease, because a fork's destination must be
+fresh by definition. With the rule, `n_seq_max = 2` is enough for parent-and-child browsing, and
+`n_seq_max = 3` leaves room for a fork made while paused on a second branch.
+
 ---
 
 ## 8. Wire protocol
@@ -520,7 +530,7 @@ checks free space, and the gate test prints the exact numbers it could not achie
 ### 13.1 Default-suite memory ceiling (measured, not tuned)
 
 `pytest tests/` runs every module in one process, and the modules do not share a model, so the
-measured `Maximum resident set size` of the default suite is **≤ 810,000 kB**. That number is a
+measured `Maximum resident set size` of the default suite is **≤ 880,000 kB** (786,092 kB without Gate 3, 834,720–860,400 kB with it across five runs). That number is a
 property of the process, not a target to tune: one shared 576 MiB model is resident while a module
 runs, and the high-water mark also carries the Python/engine heap left by earlier modules. What
 matters for leaks is the session curve, and it is flat: 20 × (create → step → delete) plateaus at

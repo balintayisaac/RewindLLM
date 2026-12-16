@@ -44,8 +44,19 @@ jobs:
           uv --version
           uv python list --only-installed
 
-      - name: install dependencies
-        run: make setup
+      # Split from `make setup` so a failure names the command that failed: uv's
+      # venv creation and its resolver fail for very different reasons.
+      - name: create venv
+        run: uv venv --python 3.14
+
+      - name: install wheels
+        run: uv pip install --python .venv/bin/python -r requirements.txt
+
+      - name: verify the venv
+        run: |
+          .venv/bin/python -V
+          .venv/bin/python -c "import numpy, lz4, fastapi, uvicorn, websockets, orjson, httpx, pytest; print('imports ok')"
+
 
       - name: fetch llama.cpp b6500 + headers
         run: make llama

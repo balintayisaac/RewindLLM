@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.14, ctypes → prebuilt `libllama.so`/`libggml*.so` (llama.cpp **b6500**), NumPy 2.5, lz4 4.4, FastAPI 0.168 + uvicorn 0.56, pytest 9.2; UI: Vite + React + TypeScript + Tailwind v4, hand-rolled SVG, zustand.
 
-**Spec:** `docs/superpowers/specs/2026-12-14-rewindllm-design.md` (drafted at `/home/isaacb/.opencode/plan/2026-12-14-rewindllm-design.md`; move it into the repo in Task 0).
+**Spec:** `docs/superpowers/specs/2026-12-14-rewindllm-design.md`.
 
 ## Global Constraints
 

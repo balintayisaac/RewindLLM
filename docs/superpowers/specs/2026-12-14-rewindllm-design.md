@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-14
 **Status:** awaiting approval
-**Target repo:** `/home/isaacb/RewindLLM` (empty)
+**Target repo:** this repository (was empty at the start)
 **Intended final path in repo:** `docs/superpowers/specs/2026-12-14-rewindllm-design.md`
 
 ---

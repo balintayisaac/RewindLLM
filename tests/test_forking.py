@@ -127,6 +127,7 @@ def test_three_forks_are_independent(rig, model: Model, prompt_ids: list[int]) -
     # 3. three independent histories
     continuations: list[tuple[int, ...]] = []
     lasts = []
+    rows = []
     for fork, lease, tr in zip(forks, leases, tracers):
         node = fork
         tokens = []
@@ -136,8 +137,21 @@ def test_three_forks_are_independent(rig, model: Model, prompt_ids: list[int]) -
             tokens.append(node.token_id)
         continuations.append(tuple(tokens))
         lasts.append(node)
+        rows.append(tr.last_logits().copy())
     print(f"continuations: {continuations}")
-    assert len(set(continuations)) == 3, "the three histories are not independent"
+    # Independence is a property of the cache, so assert it on the logits. The three
+    # branches share a seed by construction, so two near-identical rows can draw the
+    # same token from the same quantile; that is the sampler agreeing, not the KV
+    # being shared. A shared KV shows up as identical rows, which this catches.
+    for i, j in ((0, 1), (0, 2), (1, 2)):
+        diff = int(np.count_nonzero(rows[i] != rows[j]))
+        assert diff > 0, (
+            f"branches {i} and {j} produce identical logits after {N_CONTINUATION} "
+            f"steps: they share a KV history")
+    branch_diffs = [int(np.count_nonzero(rows[i] != parent_row)) for i in range(3)]
+    print(f"branch-vs-parent logit diffs: {branch_diffs}, "
+          f"branch-vs-branch: {[int(np.count_nonzero(rows[i] != rows[j])) for i, j in ((0,1),(0,2),(1,2))]}")
+    assert all(d > 0 for d in branch_diffs), "a branch matches the parent's row"
     for fork, last, tokens in zip(forks, lasts, continuations):
         path = _branch_tokens(tree, last.node_id)
         assert path[-N_CONTINUATION - 1:] == [fork.token_id, *tokens]

@@ -1,7 +1,7 @@
 """Bindings gate: the ctypes layer must load, tokenize, decode, and free cleanly.
 
 Every number asserted here was measured on the gate model
-(`syntara-draft-0.5b-q8_0.gguf`, 24 layers, vocab 151,936). If a different model
+(`qwen2.5-0.5b-instruct-q8_0.gguf`, 24 layers, vocab 151,936). If a different model
 answers, these assertions fail loudly rather than silently passing (checklist T3).
 """
 from __future__ import annotations

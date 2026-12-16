@@ -18,7 +18,11 @@ LLAMA_DIR = ROOT / "third_party" / "llama-b6500"
 LIB_DIR = LLAMA_DIR / "lib"
 INCLUDE_DIR = LLAMA_DIR / "include"
 
-DEFAULT_MODEL = Path("/home/isaacb/Syntara/models/syntara-draft-0.5b-q8_0.gguf")
+# The gate model is a small public GGUF fetched into the repo by
+# scripts/fetch_model.sh, so a checkout is self-contained and no test depends on
+# the operator's private model directory. Override with REWINDLLM_MODEL.
+DEFAULT_MODEL = Path(__file__).resolve().parent.parent / ".models" / "qwen2.5-0.5b-instruct-q8_0.gguf"
+MODEL_SHA256 = "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
 
 FETCH_HINT = "run scripts/fetch_llama.sh first (downloads the pinned b6500 bundle)"
 
@@ -70,5 +74,6 @@ def probe_output(include_dir: Path, tmp_path_factory: pytest.TempPathFactory) ->
 def model_path() -> Path:
     path = model_path_from_env()
     if not path.exists():
-        pytest.fail(f"gate model not found: {path} (override with REWINDLLM_MODEL)")
+        pytest.fail(f"gate model not found: {path} — run scripts/fetch_model.sh "
+                    f"(or set REWINDLLM_MODEL)")
     return path

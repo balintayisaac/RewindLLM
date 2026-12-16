@@ -19,3 +19,5 @@ reports/
 # Node
 node_modules/
 ui/dist/
+.models/
+.tmp/

@@ -16,7 +16,7 @@ evidence you produced yourself*. Quote the command output in your verdict.
       skipped because a model is missing, the task is incomplete (`xdg` exception: Task 18's
       `BLOCKED-RESOURCE` verdict, which must be written to `reports/`, not skipped).
 - [ ] **T3 — No silent model substitution.** The engine under test is
-      `syntara-draft-0.5b-q8_0.gguf` (vocab **151,936**, 24 layers). Print `model.meta` and confirm.
+      `qwen2.5-0.5b-instruct-q8_0.gguf` (vocab **151,936**, 24 layers). Print `model.meta` and confirm.
       A test that quietly passes on a different model is a false gate.
 - [ ] **T4 — Numbers on the wire are computed, not invented.** Grep the implementation for any
       literal that also appears in the UI or the docs (e.g. `0.8`, `40`, `512`) and confirm each is a

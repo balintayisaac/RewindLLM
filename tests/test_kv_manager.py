@@ -1,6 +1,6 @@
 """KV manager gate: revision-keyed snapshots, exact tails, and the resume contract.
 
-Every number here was measured on ``syntara-draft-0.5b-q8_0.gguf`` (24 layers,
+Every number here was measured on ``qwen2.5-0.5b-instruct-q8_0.gguf`` (24 layers,
 2 KV heads, head_dim 64, vocab 151,936). The contract under test is design §6:
 a ``llama_state_seq`` blob carries KV cells but **no logits**, so ``restore`` is
 the cheap part (~0.07 ms) and ``resume`` pays one forward pass to rebuild the

@@ -64,10 +64,16 @@ from engine.sampler import SamplerConfig
 
 logger = logging.getLogger("rewindllm.server")
 
+# Repo-local by default so a checkout is self-contained: scripts/fetch_model.sh puts
+# the 644 MiB public GGUF in .models/. REWINDLLM_MODEL wins for any other model.
 DEFAULT_MODEL_PATH = Path(os.environ.get(
-    "REWINDLLM_MODEL", "/home/isaacb/Syntara/models/syntara-draft-0.5b-q8_0.gguf"))
-DEFAULT_N_CTX = 1024
-DEFAULT_N_SEQ_MAX = 8
+    "REWINDLLM_MODEL",
+    Path(__file__).resolve().parent.parent / ".models" / "qwen2.5-0.5b-instruct-q8_0.gguf"))
+# The KV cache is partitioned: one sequence gets n_ctx // n_seq_max. 2048/4 gives every
+# branch 512 tokens, which is the smallest geometry that still leaves room for a fork
+# while a second branch is paused.
+DEFAULT_N_CTX = 2048
+DEFAULT_N_SEQ_MAX = 4
 DEFAULT_BUDGET_BYTES = 512 * 2**20
 BUFFER_MAXLEN = 512
 CLIENT_QUEUE_MAXLEN = 1024

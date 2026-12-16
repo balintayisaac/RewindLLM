@@ -9,7 +9,7 @@ The audit rules this file enforces (Task 4):
 4. no silent success — one ``build_probs`` call per step feeds both the draw and
    the telemetry, so the result cannot describe a different distribution.
 
-Everything here runs on ``syntara-draft-0.5b-q8_0.gguf`` (vocab 151,936); the
+Everything here runs on ``qwen2.5-0.5b-instruct-q8_0.gguf`` (vocab 151,936); the
 prompt is Task 5's ChatML prompt, so the printed 8-token reference can be pinned
 as the golden sequence.
 """
@@ -38,8 +38,8 @@ SEEDED = SamplerConfig(temperature=1.0, top_k=40, top_p=1.0, min_p=0.0, seed=7)
 # Greedy reference for the 14-token ChatML prompt above. The ids are the
 # reference; the text is their human-readable form. A model or tokenizer swap
 # must fail this, not silently produce a different-but-deterministic sequence.
-GOLDEN_IDS = [32, 1376, 19083, 6500, 10533, 821, 304, 264]
-GOLDEN_TEXT = "A key-value cache stores data in a"
+GOLDEN_IDS = [32, 730, 19625, 6500, 374, 264, 943, 315]
+GOLDEN_TEXT = "A K-V cache is a type of"
 
 
 @pytest.fixture(scope="module")

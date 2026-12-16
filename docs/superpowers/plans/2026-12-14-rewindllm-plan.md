@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Engine model for all gates: `/home/isaacb/Syntara/models/syntara-draft-0.5b-q8_0.gguf`, overridable by env `REWINDLLM_MODEL`. Never auto-load any other GGUF.
+- Engine model for all gates: `<repo>/.models/qwen2.5-0.5b-instruct-q8_0.gguf` (fetched by `scripts/fetch_model.sh`, sha256 `ca59ca7f…`), overridable by env `REWINDLLM_MODEL`. Never auto-load any other GGUF.
 - llama.cpp pin: tag `b6500`, zip `llama-b6500-bin-ubuntu-x64.zip`, sha256 `716803084e565fe779bc2d01ea576c418be141f8fabac97509bc6d7c3cd786b2`.
 - Python 3.14.4 only, no `pip`; create the venv with `uv venv --python 3.14` and install with `uv pip`.
 - Never iterate the vocabulary in Python; all logit math through NumPy.

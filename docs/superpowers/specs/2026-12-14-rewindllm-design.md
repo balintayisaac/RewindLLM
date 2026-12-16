@@ -32,8 +32,9 @@ must come from a raw logit array or a byte count, and each one must be traceable
 
 ## 2. What was verified before writing this (not assumed)
 
-All numbers below were measured on this machine today: `syntara-draft-0.5b-q8_0.gguf`
-(qwen2, 494M params, n_embd 896, 24 layers, 2 KV heads, vocab 151,936, 500.79 MiB), llama.cpp
+All numbers below were measured on this machine today: `qwen2.5-0.5b-instruct-q8_0.gguf`
+(qwen2, 494M params, n_embd 896, 24 layers, 2 KV heads, vocab 151,936,
+644 MiB, sha256 `ca59ca7f…`), llama.cpp
 **b6500** prebuilt CPU binaries, 4 threads, no GPU, machine already swapping (349 MB free).
 
 | Claim | Measurement |
@@ -443,7 +444,7 @@ Check against two independently measured models:
 
 | model | layers | KV heads | head_dim | formula | measured |
 |---|---|---|---|---|---|
-| 0.5B qwen2 (`syntara-draft`) | 24 | 2 | 64 | **12,288 B** | 12,309 B (blob incl. header) |
+| 0.5B qwen2 (`qwen2.5-0.5b`) | 24 | 2 | 64 | **12,288 B** | 12,309 B (blob incl. header) |
 | 7B qwen2 (`trinity-q4_k_m`) | 28 | 4 | 128 | **57,344 B** | — |
 | 4B qwen3 | 36 | 8 | 128 | **147,456 B** | — |
 

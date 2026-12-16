@@ -517,6 +517,20 @@ recorded verdict of either `PASS` with measured `tok/s`, `restore_ms` and peak R
 Downloading a 2.5 GB model into 3.7 GB of free disk is the step that can fail, so `scripts/fetch_tier1.sh`
 checks free space, and the gate test prints the exact numbers it could not achieve.
 
+### 13.1 Default-suite memory ceiling (measured, not tuned)
+
+`pytest tests/` runs every module in one process, and the modules do not share a model, so the
+measured `Maximum resident set size` of the default suite is **≤ 810,000 kB**. That number is a
+property of the process, not a target to tune: one shared 576 MiB model is resident while a module
+runs, and the high-water mark also carries the Python/engine heap left by earlier modules. What
+matters for leaks is the session curve, and it is flat: 20 × (create → step → delete) plateaus at
+~662–669 MB with no per-session growth, and the server module on its own stays under 700 MB.
+
+Consequently: no test may call `mallopt`/`malloc_trim` (or any other process-wide allocator knob) to
+manufacture headroom — the same suite peaks at 801,008 kB without such tuning, and a number that
+depends on module order is not a measurement. A test that genuinely needs a second model resident
+while a module fixture's model is alive still runs in an asserted child process (§9).
+
 ## 14. Left to the builder
 
 Exact FastAPI dependency versions (pin after first install), the Vite plugin set beyond React and

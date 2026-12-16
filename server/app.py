@@ -10,8 +10,12 @@ Policies this module exists to enforce:
    ``deque(maxlen=buffer_maxlen)`` ring and into per-client queues. On the last
    disconnect the server submits ``pause``; the pump keeps draining, so the
    worker never blocks. Reconnecting with ``?since_seq=N`` replays buffered
-   events with ``seq > N``; if the ring no longer covers that range the server
-   sends ``{"type": "resync", "reason": "buffer_miss", "oldest_seq": ...}``.
+   events with ``seq > N``; the default ``N = -1`` means "everything the ring
+   holds". If the ring no longer covers the requested range (including that
+   default once it has wrapped) the server sends
+   ``{"type": "resync", "reason": "buffer_miss", "oldest_seq": ...}`` and the
+   client re-fetches ``/tree``. A client whose own queue overflows is closed with
+   code 1008 and logged, never left stranded in ``session.clients``.
 3. **Shutdown is orderly.** The lifespan stops every actor (bounded join), then
    closes the one shared ``Model`` exactly once.
 
@@ -24,29 +28,36 @@ import contextlib
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from engine.actor import (
     Command,
     EngineActor,
+    ErrorEvent,
+    ExportEvent,
     NodeEvent,
     SessionConfig,
     SessionCore,
     TelemetryEvent,
     TreeEvent,
 )
-from engine.kv_manager import available_ram_bytes
+from engine.kv_manager import (
+    available_ram_bytes,
+    ceiling_bytes,
+    predict_kv_bytes_per_token,
+)
 from engine.llama_bindings import Model
 from engine.sampler import SamplerConfig
 
@@ -61,13 +72,25 @@ BUFFER_MAXLEN = 512
 CLIENT_QUEUE_MAXLEN = 1024
 REQUEST_TIMEOUT = 10.0
 
-# Commands a websocket client may send. Lifecycle (stop/close) belongs to DELETE.
+# Client inputs are bounded before anything is allocated: a big Context is a big KV
+# cache, and the capacity ceiling would otherwise rise with it.
+MAX_N_CTX = 8192
+MAX_N_SEQ_MAX = 8
+RAM_CEILING_BYTES = 2 * 2**30          # min(2 GiB, 35% of available), via ceiling_bytes
+EXPORT_DIRNAME = "exports"             # server-owned; no client-supplied path
+ACTOR_THREAD = "rewindllm-actor"
+
+# Commands a websocket client may send. Lifecycle (stop/close) belongs to DELETE,
+# and ``export`` belongs to POST /sessions/{id}/export: a websocket op must never be
+# able to name a filesystem path.
 WIRE_OPS = frozenset({"begin", "step", "start", "pause", "fork", "rewind",
-                      "swap_active", "resume_to", "tree", "export"})
-WIRE_FIELDS = frozenset({"op", "node_id", "token_id", "cfg", "path"})
+                      "swap_active", "resume_to", "tree"})
+WIRE_FIELDS = frozenset({"op", "node_id", "token_id", "cfg"})
 
 
 class SamplerBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     temperature: float = 0.8
     top_k: int = 40
     top_p: float = 0.95
@@ -76,12 +99,20 @@ class SamplerBody(BaseModel):
 
 
 class CreateSessionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     prompt: str
     model_path: str | None = None
     n_ctx: int | None = None
     n_seq_max: int | None = None
     max_tokens: int | None = None
     cfg: SamplerBody = SamplerBody()
+
+
+class ExportBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["json", "sqlite"]
 
 
 @dataclass(frozen=True)
@@ -103,14 +134,29 @@ class Session:
     n_ctx: int
     n_seq_max: int
     buffer: deque = field(default_factory=lambda: deque(maxlen=BUFFER_MAXLEN))
-    clients: set[asyncio.Queue] = field(default_factory=set)
+    clients: dict[asyncio.Queue, WebSocket] = field(default_factory=dict)
     sockets: set[WebSocket] = field(default_factory=set)
+    tasks: set[asyncio.Task] = field(default_factory=set)
     waiters: list[tuple[Callable[[Any], bool], asyncio.Future, int]] = field(
         default_factory=list)
     pump: asyncio.Task | None = None
     last_seq: int = -1
     node_count: int = 0
     telemetry: TelemetryEvent | None = None
+
+
+class EngineRequestError(RuntimeError):
+    """The actor answered a command with an ``ErrorEvent``; no response is coming."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(f"{kind}: {message}")
+        self.kind = kind
+        self.message = message
+
+
+async def _close_socket(websocket: WebSocket, code: int) -> None:
+    with contextlib.suppress(Exception):
+        await websocket.close(code=code)
 
 
 # -- per-session event pump -------------------------------------------------
@@ -129,14 +175,26 @@ async def _pump(session: Session) -> None:
                 session.telemetry = event
             for waiter in list(session.waiters):
                 match, future, baseline = waiter
-                if event.seq > baseline and match(event) and not future.done():
+                if event.seq <= baseline or future.done():
+                    continue
+                if isinstance(event, ErrorEvent):
+                    # Never wait out the timeout for a command the actor just refused.
+                    future.set_exception(EngineRequestError(event.kind, event.message))
+                    session.waiters.remove(waiter)
+                elif match(event):
                     future.set_result(event)
                     session.waiters.remove(waiter)
-            for client in list(session.clients):
+            for queue, websocket in list(session.clients.items()):
                 try:
-                    client.put_nowait(event)
-                except asyncio.QueueFull:         # slow client: drop it, keep the stream
-                    session.clients.discard(client)
+                    queue.put_nowait(event)
+                except asyncio.QueueFull:
+                    session.clients.pop(queue, None)
+                    logger.warning("session %s: closing a client whose queue is full "
+                                   "(%d events undelivered)",
+                                   session.session_id, CLIENT_QUEUE_MAXLEN)
+                    task = asyncio.create_task(_close_socket(websocket, 1008))
+                    session.tasks.add(task)
+                    task.add_done_callback(session.tasks.discard)
     except asyncio.CancelledError:
         raise
     except Exception:                     # noqa: BLE001 — a dead pump must be loud
@@ -160,17 +218,32 @@ async def _request(session: Session, command: Command, match: Callable[[Any], bo
 
 
 async def _shutdown_session(session: Session) -> None:
-    for socket in list(session.sockets):
+    """Close the socket and the pump, then **always** stop the actor (it owns the Context)."""
+    try:
+        for socket in list(session.sockets):
+            with contextlib.suppress(Exception):
+                await socket.close(code=1001)
+        session.sockets.clear()
+        if session.pump is not None:
+            session.pump.cancel()
+            # A pump that already died must not take the shutdown path with it.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await session.pump
+            session.pump = None
+    finally:
+        await asyncio.to_thread(session.actor.stop, REQUEST_TIMEOUT)
+
+
+async def _stop_stray_actors(app: FastAPI) -> None:
+    """Stop any actor the request path missed; never close the model under a live one."""
+    strays = [actor for actor in app.state.actors
+              if actor._thread is not None and actor._thread.is_alive()]
+    for _actor in strays:
+        logger.warning("stopping an actor that outlived its session")
         with contextlib.suppress(Exception):
-            await socket.close(code=1001)
-    session.sockets.clear()
-    if session.pump is not None:
-        session.pump.cancel()
-        # A pump that already died must not take the shutdown path with it.
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await session.pump
-        session.pump = None
-    await asyncio.to_thread(session.actor.stop, REQUEST_TIMEOUT)
+            await asyncio.to_thread(_actor.stop, REQUEST_TIMEOUT)
+    app.state.actors = [actor for actor in app.state.actors
+                        if actor._thread is not None and actor._thread.is_alive()]
 
 
 def _is(kind: type) -> Callable[[Any], bool]:
@@ -213,12 +286,20 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
             for session in list(app.state.sessions.values()):
                 await _shutdown_session(session)
             app.state.sessions.clear()
-            await asyncio.to_thread(model.close)
-            app.state.model = None
+            await _stop_stray_actors(app)
+            alive = [t for t in threading.enumerate() if t.name == ACTOR_THREAD]
+            if alive:
+                # Closing the shared model under a live actor is a segfault, not an error.
+                logger.error("refusing to close the shared model: %d actor thread(s) "
+                             "still alive", len(alive))
+            else:
+                await asyncio.to_thread(model.close)
+                app.state.model = None
 
     app = FastAPI(title="RewindLLM", lifespan=lifespan)
     app.state.settings = settings
     app.state.sessions = {}
+    app.state.actors = []
     app.state.model = None
     app.state.model_desc = ""
     app.state.session_lock = asyncio.Lock()
@@ -245,26 +326,57 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
             n_seq_max = body.n_seq_max if body.n_seq_max is not None else DEFAULT_N_SEQ_MAX
             if n_ctx <= 0 or n_seq_max <= 0:
                 raise HTTPException(status_code=400, detail="n_ctx and n_seq_max must be positive")
+            # S3: bound the client's knobs before a Context of that size can exist.
+            if n_ctx > MAX_N_CTX:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"n_ctx={n_ctx} exceeds the server limit n_ctx <= {MAX_N_CTX}")
+            if n_seq_max > MAX_N_SEQ_MAX:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"n_seq_max={n_seq_max} exceeds the server limit "
+                           f"n_seq_max <= {MAX_N_SEQ_MAX}")
             capacity = n_ctx // n_seq_max
             model: Model = app.state.model
             prompt_tokens = await asyncio.to_thread(model.vocab.tokenize, body.prompt, False)
-            if len(prompt_tokens) >= capacity:
+            if not prompt_tokens:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"prompt tokenized to 0 tokens ({model.vocab.n_tokens}-entry "
+                           f"vocabulary of {app.state.model_desc}); add text the tokenizer "
+                           f"can encode")
+            need = len(prompt_tokens) + 2          # the prompt plus a first token plus slack
+            if capacity < need:
                 raise HTTPException(
                     status_code=400,
                     detail=f"prompt is {len(prompt_tokens)} tokens but capacity per branch "
-                           f"is {capacity} (n_ctx={n_ctx} // n_seq_max={n_seq_max})")
+                           f"is {capacity} (n_ctx={n_ctx} // n_seq_max={n_seq_max}); at "
+                           f"least {need} are needed (prompt + 2)")
+            # S3: KV estimate before the allocation, against min(2 GiB, 35% of available).
+            bpt = predict_kv_bytes_per_token(model.n_layer, model.n_head_kv, model.head_dim)
+            available = available_ram_bytes()
+            ceiling = ceiling_bytes(bpt, n_ctx, available, RAM_CEILING_BYTES)
+            estimate = bpt * n_ctx
+            if estimate > ceiling:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"n_ctx={n_ctx} needs about {estimate:,} B of KV "
+                           f"({bpt:,} B/token) but the ceiling is {ceiling:,} B "
+                           f"(min(2 GiB, 35% of {available:,} B available))")
             cfg = SamplerConfig(**body.cfg.model_dump())
             session_id = uuid.uuid4().hex[:12]
+            # E1: the budget is part of the frozen config, so it is fixed before the
+            # actor binds the core and cannot be changed mid-stream.
             session_cfg = SessionConfig(
                 model_path=settings.model_path, n_ctx=n_ctx, n_seq_max=n_seq_max,
                 budget_bytes=settings.budget_bytes,
-                spill_dir=settings.spill_dir / session_id)
+                spill_dir=settings.spill_dir / session_id,
+                max_tokens=body.max_tokens)
             # Policy 1: building a Context and prefilling both decode. Neither may run
             # on the loop, so the core is built in a worker thread and bound (and used)
             # by the actor's own thread from the first command on.
             core = await asyncio.to_thread(SessionCore, session_cfg, prompt_tokens, cfg,
                                            model)
-            core.max_tokens = body.max_tokens     # pre-bind: the core has no owner yet
             actor = EngineActor(core, asyncio.get_running_loop())
             actor.start()
             session = Session(session_id=session_id, core=core, actor=actor,
@@ -278,9 +390,12 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
                 # *steppable*: nothing generates until a client submits "start".
                 await _request(session, Command("begin"), _is(NodeEvent))
             except BaseException:
-                await _shutdown_session(session)
+                await asyncio.to_thread(actor.stop, REQUEST_TIMEOUT)
                 raise
             app.state.sessions[session_id] = session
+            app.state.actors = [a for a in app.state.actors
+                                if a._thread is not None and a._thread.is_alive()]
+            app.state.actors.append(actor)
             logger.info("session %s created (n_ctx=%d n_seq_max=%d)", session_id,
                         n_ctx, n_seq_max)
             return {"session_id": session_id, "state": core.state,
@@ -303,13 +418,19 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
     @app.get("/sessions/{session_id}/tree")
     async def get_tree(session_id: str) -> dict:
         session = _session_or_404(app, session_id)
-        event = await _request(session, Command("tree"), _is(TreeEvent))
+        try:
+            event = await _request(session, Command("tree"), _is(TreeEvent))
+        except EngineRequestError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return event.tree
 
     @app.get("/sessions/{session_id}/nodes/{node_id}")
     async def get_node(session_id: str, node_id: str) -> dict:
         session = _session_or_404(app, session_id)
-        event = await _request(session, Command("tree"), _is(TreeEvent))
+        try:
+            event = await _request(session, Command("tree"), _is(TreeEvent))
+        except EngineRequestError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         for node in event.tree["nodes"]:
             if node["node_id"] == node_id:
                 return node
@@ -320,8 +441,29 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
         session = app.state.sessions.pop(session_id, None)
         if session is None:
             raise HTTPException(status_code=404, detail=f"unknown session {session_id}")
-        await _shutdown_session(session)
+        try:
+            await _shutdown_session(session)     # stops the actor in its own finally
+        finally:
+            # The actor stays in app.state.actors on purpose: a DELETE that failed to
+            # stop it must remain findable by the lifespan (and by tests), not vanish.
+            app.state.actors = [a for a in app.state.actors
+                                if a._thread is None or a._thread.is_alive()]
         return Response(status_code=204)
+
+    @app.post("/sessions/{session_id}/export")
+    async def export_session(session_id: str, body: ExportBody) -> dict:
+        """Write the trace under the server's own directory; the client never names a path."""
+        session = _session_or_404(app, session_id)
+        directory = app.state.settings.spill_dir / EXPORT_DIRNAME
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        path = directory / f"{session_id}-{stamp}.{body.format}"
+        try:
+            event = await _request(session, Command("export", path=path), _is(ExportEvent))
+        except EngineRequestError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"path": event.path, "format": event.format,
+                "bytes": os.path.getsize(event.path)}
 
     @app.get("/healthz")
     async def healthz() -> dict:
@@ -339,7 +481,7 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
         await websocket.accept()
         queue: asyncio.Queue = asyncio.Queue(maxsize=CLIENT_QUEUE_MAXLEN)
         since_raw = websocket.query_params.get("since_seq")
-        session.clients.add(queue)
+        session.clients[queue] = websocket
         session.sockets.add(websocket)
         try:
             try:
@@ -348,8 +490,10 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
                 await websocket.close(code=1008)
                 return
             oldest = session.buffer[0].seq if session.buffer else None
-            # The default is -1: a fresh client gets the whole retained stream, so it
-            # can render the session without a second /tree round-trip.
+            # The default is -1: "everything the ring still holds". That is the whole
+            # stream only while the ring has not wrapped; once it has, an event exists
+            # that cannot be replayed, so the client gets ``resync`` and must re-fetch
+            # /tree — never a silently gapped replay.
             if since < session.last_seq and (oldest is None or oldest > since + 1):
                 await websocket.send_json({"type": "resync", "reason": "buffer_miss",
                                            "oldest_seq": oldest if oldest is not None
@@ -370,7 +514,7 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
                 with contextlib.suppress(asyncio.CancelledError):
                     await sender
         finally:
-            session.clients.discard(queue)
+            session.clients.pop(queue, None)
             session.sockets.discard(websocket)
             if not session.clients and session.core.state == "running":
                 try:
@@ -401,14 +545,12 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
             node_id = payload.get("node_id")
             token_id = payload.get("token_id")
             cfg_body = payload.get("cfg")
-            path = payload.get("path")
             if node_id is not None and not isinstance(node_id, str):
                 raise ValueError("node_id must be a string")
             if token_id is not None and not isinstance(token_id, int):
                 raise ValueError("token_id must be an integer")
             cfg = SamplerConfig(**cfg_body) if cfg_body is not None else None
-            command = Command(op=op, node_id=node_id, token_id=token_id, cfg=cfg,
-                              path=Path(path) if path is not None else None)
+            command = Command(op=op, node_id=node_id, token_id=token_id, cfg=cfg)
         except Exception as exc:              # noqa: BLE001 — bad command keeps the socket
             await websocket.send_json({"type": "error", "kind": "BadCommand",
                                        "message": str(exc), "seq": session.last_seq})

@@ -72,11 +72,10 @@ def _core(model_path: Path, tmp_path: Path, max_tokens: int | None = None,
           n_ctx: int = 512) -> SessionCore:
     assert _SHARED_MODEL is not None, "shared_model fixture did not run"
     cfg = SessionConfig(model_path=model_path, n_ctx=n_ctx, n_seq_max=4,
-                        budget_bytes=64 * 2**20, spill_dir=tmp_path / "spill")
-    core = SessionCore(cfg, PROMPT_IDS, SamplerConfig(temperature=0.0),
+                        budget_bytes=64 * 2**20, spill_dir=tmp_path / "spill",
+                        max_tokens=max_tokens)
+    return SessionCore(cfg, PROMPT_IDS, SamplerConfig(temperature=0.0),
                        model=_SHARED_MODEL)
-    core.max_tokens = max_tokens
-    return core
 
 
 async def _next(actor: EngineActor, timeout: float = 5.0):
@@ -731,5 +730,106 @@ def test_events_are_frozen_and_json_native(model_path: Path, tmp_path: Path) -> 
         node_event = next(e for e in collected if isinstance(e, NodeEvent))
         with pytest.raises(FrozenInstanceError):
             node_event.node = {}                        # type: ignore[misc]
+
+    _run(scenario)
+
+
+# -- E1: max_tokens is a capability, not a knob ------------------------------
+def test_max_tokens_is_a_capability(model_path: Path, tmp_path: Path) -> None:
+    """A budget fixed at construction: the attribute cannot be reassigned at all."""
+    core = _core(model_path, tmp_path, max_tokens=2)
+    assert core.max_tokens == 2
+    with pytest.raises(AttributeError):
+        core.max_tokens = 5                     # no setter: mid-stream budgets are illegal
+    assert core.max_tokens == 2
+    core.bind_thread()
+    try:
+        core.begin()
+        assert core.state == "running"          # one of the two tokens spent
+        core.step()
+        assert core.state == "done" and core.done_reason == "max_tokens"
+    finally:
+        core.close()
+
+
+def test_begin_that_spends_the_budget_lands_in_done(model_path: Path,
+                                                    tmp_path: Path) -> None:
+    """max_tokens=1: begin() is the whole run, and it must say so with one DoneEvent."""
+    async def scenario() -> None:
+        core = _core(model_path, tmp_path, max_tokens=1)
+        actor = EngineActor(core, asyncio.get_running_loop())
+        actor.start()
+        try:
+            actor.submit(Command("begin"))
+            seen = await _until(actor, lambda e: isinstance(e, DoneEvent))
+            assert [type(event).__name__ for event in seen] == \
+                ["NodeEvent", "StateEvent", "DoneEvent"]
+            assert seen[1].state == "done" and seen[2].reason == "max_tokens"
+            assert core.state == "done" and core.done_reason == "max_tokens"
+
+            actor.submit(Command("start"))       # no generation left: state only
+            state = (await _until(actor, lambda e: isinstance(e, StateEvent)))[-1]
+            await asyncio.sleep(0)               # let any trailing put land
+            assert state.state == "done"
+            assert actor.events.empty(), "a second terminal event was emitted"
+        finally:
+            actor.stop()
+
+    _run(scenario)
+
+
+# -- E2: stop() drains on the loop, never from the caller's thread -----------
+def test_stop_drains_events_on_the_loop_thread(model_path: Path, tmp_path: Path) -> None:
+    async def scenario() -> None:
+        loop_ident = threading.get_ident()
+        core = _core(model_path, tmp_path)
+        actor = EngineActor(core, asyncio.get_running_loop(), event_maxsize=2)
+        actor.start()
+        for _ in range(4):
+            actor.submit(Command("tree"))        # two events each: the queue fills at 2
+        for _ in range(200):
+            if actor.events.qsize() == 2:
+                break
+            await asyncio.sleep(0.005)
+        assert actor.events.qsize() == 2, "the worker did not fill the event queue"
+        await asyncio.wait_for(asyncio.to_thread(actor.stop), 10.0)
+
+        assert actor._drain_thread == loop_ident, "the drain ran off the event loop"
+        assert actor.events.empty(), "stop left events queued"
+        assert actor.events_discarded >= 2
+        assert actor._next_seq - actor.events_discarded <= 1     # the cancelled in-flight put
+        assert not actor._thread.is_alive()
+
+    _run(scenario)
+
+
+def test_stop_is_bounded_and_lossless_50_times(model_path: Path,
+                                               tmp_path: Path) -> None:
+    """50 full queues stopped from a worker thread: no hang, no leftover thread, no drift."""
+    async def one_trial(loop_ident: int) -> None:
+        core = _core(model_path, tmp_path, n_ctx=64)
+        actor = EngineActor(core, asyncio.get_running_loop(), event_maxsize=2)
+        actor.start()
+        for _ in range(3):
+            actor.submit(Command("tree"))
+        for _ in range(200):
+            if actor.events.qsize() == 2:
+                break
+            await asyncio.sleep(0.005)
+        assert actor.events.qsize() == 2, "the worker never blocked on a full queue"
+        queued = actor.events.qsize()
+        await asyncio.wait_for(asyncio.to_thread(actor.stop), 5.0)   # bounded: never hangs
+
+        assert actor._drain_thread == loop_ident, "the drain ran off the event loop"
+        assert actor.events.empty()
+        assert actor.events_discarded >= queued, (actor.events_discarded, queued)
+        assert actor._next_seq - actor.events_discarded <= 1
+        assert not actor._thread.is_alive()
+        assert not [t for t in threading.enumerate() if t.name == THREAD_NAME]
+
+    async def scenario() -> None:
+        loop_ident = threading.get_ident()
+        for _ in range(50):
+            await one_trial(loop_ident)
 
     _run(scenario)

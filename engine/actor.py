@@ -136,6 +136,7 @@ class SessionConfig:
     n_threads: int = 4
     budget_bytes: int = 512 * 2**20
     spill_dir: Path = Path(".rewind")
+    max_tokens: int | None = None      # frozen capability: fixed before bind_thread()
 
 
 def _vm_rss() -> int:
@@ -168,6 +169,10 @@ class SessionCore:
     "or done": reaching ``max_tokens`` at that call finishes the session
     (``done_reason="max_tokens"``) instead of leaving a steppable-looking ``running``.
 
+    ``max_tokens`` is a *capability*, not a knob: it comes from ``SessionConfig`` and is
+    read-only, so it is fixed before ``bind_thread()`` and cannot be changed mid-stream.
+    ``begin()`` spends one token; a budget that is already spent lands in ``done``.
+
     **Actor commands** (``error`` means one ``ErrorEvent`` and no state change;
     ``state`` is a ``StateEvent`` with the unchanged state):
 
@@ -192,7 +197,7 @@ class SessionCore:
         self._owner: int | None = None
         self._closed = False
         self._state: State = "new"
-        self.max_tokens: int | None = None
+        self._max_tokens = cfg.max_tokens
         self._done_reason: str | None = None
         self._generated = 0
         self._seq: int | None = None
@@ -211,6 +216,11 @@ class SessionCore:
     @property
     def state(self) -> State:
         return self._state
+
+    @property
+    def max_tokens(self) -> int | None:
+        """The generation budget, fixed at construction (no setter: see SessionConfig)."""
+        return self._max_tokens
 
     @property
     def done_reason(self) -> str | None:
@@ -262,13 +272,15 @@ class SessionCore:
         self._generated = 1
         self._state = "running"
         self._note_eog(node)
+        if self._state == "running" and not self.can_step():
+            self.finish("max_tokens")          # begin() already spent the whole budget
         return NodeEvent(self._node_wire(node))
 
     def can_step(self) -> bool:
         self._require_owner_thread()
         if self._state != "running":
             return False
-        return self.max_tokens is None or self._generated < self.max_tokens
+        return self._max_tokens is None or self._generated < self._max_tokens
 
     def step(self) -> NodeEvent:
         self._require_owner_thread()
@@ -285,8 +297,8 @@ class SessionCore:
         self._tree.set_active(node.node_id)
         self._generated += 1
         self._note_eog(node)
-        if self._state == "running" and self.max_tokens is not None \
-                and self._generated >= self.max_tokens:
+        if self._state == "running" and self._max_tokens is not None \
+                and self._generated >= self._max_tokens:
             self._state, self._done_reason = "done", "max_tokens"
         return NodeEvent(self._node_wire(node))
 
@@ -458,6 +470,8 @@ class EngineActor:
     * ``stop()`` cancels the in-flight put, drains the event queue (counting
       ``events_discarded``), discards queued commands to make room for the
       sentinel, and joins. A consumer that died must never hang ``stop()``.
+      ``stop()`` is called from any thread, so the drain is scheduled on the event
+      loop and awaited (bounded): no ``asyncio.Queue`` method runs off its loop.
     * After ``_closed`` is set no new event is emitted. A put already scheduled on
       the loop may still land just after ``stop()`` returns, so drain once the
       loop yields if you need a strictly final queue.
@@ -479,6 +493,7 @@ class EngineActor:
         self._emit_lock = threading.Lock()      # closes the check-then-create race
         self._next_seq = 0
         self._done_emitted = False
+        self._drain_thread: int | None = None
         self.events_discarded = 0
 
     def start(self) -> None:
@@ -526,7 +541,7 @@ class EngineActor:
                     break
         thread = self._thread
         if thread is None:
-            self._drain_events()
+            self._drain_on_loop()
             return
         deadline = time.monotonic() + timeout
         while thread.is_alive() and time.monotonic() < deadline:
@@ -534,20 +549,66 @@ class EngineActor:
                 pending = list(self._pending)
             for future in pending:
                 future.cancel()
-            self._drain_events()
+            self._drain_on_loop()
             thread.join(0.002)
-        self._drain_events()
+        self._drain_on_loop()
         if thread.is_alive():
             raise RuntimeError(f"EngineActor thread did not stop within {timeout}s")
 
-    def _drain_events(self) -> None:
-        """Discard queued events so a dead consumer can never block the worker."""
+    def _drain_events(self) -> int:
+        """Discard queued events; **loop thread only** (``asyncio.Queue`` wakes waiters).
+
+        ``stop()`` is called from any thread, so it goes through ``_drain_on_loop``.
+        Any other caller is a bug: fail loudly rather than wake the worker's put waiter
+        and schedule loop callbacks from the wrong thread.
+        """
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not self._loop:
+            raise RuntimeError("asyncio.Queue must be drained on its own event loop")
+        self._drain_thread = threading.get_ident()
+        drained = 0
         while True:
             try:
                 self.events.get_nowait()
-                self.events_discarded += 1
             except asyncio.QueueEmpty:
-                return
+                return drained
+            self.events_discarded += 1
+            drained += 1
+
+    def _drain_on_loop(self, timeout: float = 1.0) -> int:
+        """Run ``_drain_events`` on the event loop; return how many events it discarded.
+
+        No ``asyncio.Queue`` method is called from here: on a full queue a wrong-thread
+        ``get_nowait`` would wake the worker's ``put`` waiter and schedule callbacks off
+        the loop. If we *are* the loop thread, drain inline; otherwise hand the routine
+        to ``call_soon_threadsafe`` and wait (bounded) for it to finish. A closed loop
+        can never be drained, so the count is best effort and returned as 0.
+        """
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self._loop:
+            return self._drain_events()
+        done = threading.Event()
+        drained = 0
+
+        def drain() -> None:
+            nonlocal drained
+            try:
+                drained = self._drain_events()
+            finally:
+                done.set()
+
+        try:
+            self._loop.call_soon_threadsafe(drain)
+        except RuntimeError:                      # the loop is gone; nowhere to drain
+            return 0
+        done.wait(timeout)
+        return drained
 
     # -- worker -------------------------------------------------------------
     def _run(self) -> None:
@@ -614,6 +675,8 @@ class EngineActor:
         if cmd.op == "begin":
             self._emit(core.begin())
             self._emit(StateEvent(core.state, core.active_node_id))
+            if core.state == "done":              # max_tokens <= 1: begin was the whole run
+                self._emit_done(core.done_reason or "done")
         elif cmd.op == "step":
             try:
                 event = core.step()

@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 from engine.actor import ExportEvent, SessionConfig, SessionCore
 from engine.export import (
     SCHEMA,
+    read_meta,
     SCHEMA_VERSION,
     export_payload,
     pack_wide,
@@ -90,6 +91,10 @@ def test_json_is_the_wire_plus_the_schema_key(tmp_path: Path) -> None:
     path = tmp_path / "trace.json"
     written = write_json(wire, path)
     assert written == path.stat().st_size
+    # without meta the output is byte-identical to the pinned shape (a caller that
+    # records nothing gets the same bytes as before the meta block existed)
+    assert json.dumps(export_payload(wire), indent=2, ensure_ascii=False) == \
+        path.read_text(encoding="utf-8")
     assert json.loads(path.read_text(encoding="utf-8")) == export_payload(wire)
     # "byte-comparable to to_wire()": every node dict is unchanged, only schema is new
     loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -98,6 +103,21 @@ def test_json_is_the_wire_plus_the_schema_key(tmp_path: Path) -> None:
     assert loaded["edges"] == wire["edges"]
     assert loaded["prompt_tokens"] == wire["prompt_tokens"]
     assert export_payload(export_payload(wire)) == export_payload(wire)
+
+
+def test_json_meta_sits_after_the_schema_and_carries_the_fingerprint(
+        tmp_path: Path) -> None:
+    wire = synthetic_wire()
+    path = tmp_path / "meta.json"
+    write_json(wire, path, meta={"model_desc": "qwen2 1B Q8_0", "fingerprint": "abc123"})
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    assert list(loaded)[:2] == ["schema", "meta"]
+    assert loaded["meta"]["fingerprint"] == "abc123"
+    assert loaded["schema"] == SCHEMA and loaded["nodes"] == wire["nodes"]
+    assert read_meta(path) == {"model_desc": "qwen2 1B Q8_0", "fingerprint": "abc123"}
+    db = tmp_path / "meta.sqlite"
+    write_sqlite(wire, db, meta={"model_desc": "qwen2 1B Q8_0", "fingerprint": "abc123"})
+    assert read_meta(db)["fingerprint"] == "abc123"
 
 
 # -- SQLite -------------------------------------------------------------------

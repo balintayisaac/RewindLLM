@@ -1,17 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "rewindllm"
 version = "0.1.0"
 description = "Local-first deterministic LLM time-travel debugger with KV-cache forking"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
     "numpy==2.5.5",
     "lz4==4.4.5",
+]
+
+[project.optional-dependencies]
+server = [
     "fastapi==0.168.0",
     "uvicorn==0.56.0",
     "websockets==17.4",
     "orjson==3.13.0",
     "httpx==0.29.0",
 ]
+
+[project.scripts]
+rewindllm = "rewindllm.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["rewindllm", "engine"]
 
 [tool.uv]
 # The project is not a distributable package; uv must not try to build/install it.

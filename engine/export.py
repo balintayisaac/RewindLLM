@@ -120,12 +120,40 @@ def unpack_wide(text: str) -> int:
     return (int(high) << 64) | int(low)
 
 
-def write_json(tree_wire: dict, path: Path) -> int:
-    """Write the pinned JSON shape; returns the number of bytes written."""
-    text = json.dumps(export_payload(tree_wire), indent=2, ensure_ascii=False)
+def write_json(tree_wire: dict, path: Path,
+               meta: dict[str, str] | None = None) -> int:
+    """Write the pinned JSON shape; returns the number of bytes written.
+
+    ``meta`` (``model_desc``/``fingerprint``, plus whatever a caller records) lands
+    right after ``schema``. Omitting it keeps the output byte-identical to the pinned
+    shape, so an old trace and a new one differ only where a caller asked them to.
+    """
+    payload = export_payload(tree_wire)
+    if meta is not None:
+        payload = {"schema": payload["schema"], "meta": dict(meta),
+                   **{key: value for key, value in payload.items() if key != "schema"}}
+    text = json.dumps(payload, indent=2, ensure_ascii=False)
     path = Path(path)
     path.write_text(text, encoding="utf-8")
     return len(text.encode("utf-8"))
+
+
+def read_meta(path: Path) -> dict[str, str]:
+    """The trace's metadata: the JSON ``meta`` block or the SQLite ``meta`` table."""
+    path = Path(path)
+    if path.suffix == ".json":
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        meta = payload.get("meta") or {}
+        if not isinstance(meta, dict):
+            raise ValueError(f"{path}: 'meta' is {type(meta).__name__}, not an object")
+        return {str(key): str(value) for key, value in meta.items()}
+    if path.suffix in (".sqlite", ".sqlite3", ".db"):
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            return dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        finally:
+            conn.close()
+    raise ValueError(f"unsupported trace suffix {path.suffix!r}: use .json or .sqlite")
 
 
 def write_sqlite(tree_wire: dict, path: Path,

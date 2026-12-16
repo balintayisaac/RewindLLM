@@ -1,0 +1,171 @@
+"""The ``rewindllm`` command line: generate, diff, assert, fork.
+
+Exit codes are the contract: **0** success, **1** a difference or a trace mismatch was
+found (that is a result, not an error), **2** usage / IO / model failure with the message
+on stderr. Argparse only: no new dependency, and ``python -m rewindllm.cli`` behaves
+exactly like the console script.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+from dataclasses import asdict
+from pathlib import Path
+
+from engine.diff import diff_paths, divergence_summary
+from engine.export import read_meta
+from engine.sampler import SamplerConfig
+from rewindllm import (Session, TraceMismatch, assert_trace, load_trace, trace)
+
+DEFAULT_N = 32
+DEFAULT_FORK_N = 8
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="rewindllm",
+        description="Deterministic LLM time travel: generate a trace, diff it, "
+                    "assert it, fork it.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="generate a trace from a prompt")
+    run.add_argument("--prompt", required=True)
+    run.add_argument("-n", "--tokens", type=int, default=DEFAULT_N)
+    run.add_argument("--out", type=Path, default=None)
+    run.add_argument("--model", type=Path, default=None)
+    run.add_argument("--temperature", type=float, default=0.8)
+    run.add_argument("--top-k", type=int, default=40)
+    run.add_argument("--top-p", type=float, default=0.95)
+    run.add_argument("--min-p", type=float, default=0.05)
+    run.add_argument("--seed", type=int, default=0)
+    run.set_defaults(func=_run)
+
+    diff = sub.add_parser("diff", help="compare two traces")
+    diff.add_argument("a", type=Path)
+    diff.add_argument("b", type=Path)
+    diff.add_argument("--node-a", default=None)
+    diff.add_argument("--node-b", default=None)
+    diff.add_argument("--json", action="store_true")
+    diff.set_defaults(func=_diff)
+
+    check = sub.add_parser("assert", help="replay a trace and report the first change")
+    check.add_argument("trace", type=Path)
+    check.add_argument("--model", type=Path, default=None)
+    check.add_argument("--at", type=int, default=None)
+    check.set_defaults(func=_assert)
+
+    fork = sub.add_parser("fork", help="fork a saved branch with a forced token")
+    fork.add_argument("trace", type=Path)
+    fork.add_argument("--node", required=True)
+    fork.add_argument("--token", type=int, required=True)
+    fork.add_argument("-n", "--tokens", type=int, default=DEFAULT_FORK_N)
+    fork.add_argument("--model", type=Path, default=None)
+    fork.add_argument("--out", type=Path, default=None)
+    fork.set_defaults(func=_fork)
+    return parser
+
+
+def _spill() -> tempfile.TemporaryDirectory:
+    return tempfile.TemporaryDirectory(prefix="rewindllm-cli-")
+
+
+def _run(args: argparse.Namespace) -> int:
+    cfg = SamplerConfig(temperature=args.temperature, top_k=args.top_k,
+                        top_p=args.top_p, min_p=args.min_p, seed=args.seed)
+    with _spill() as spill:
+        result = trace(args.prompt, n=args.tokens, model=args.model, cfg=cfg,
+                       spill_dir=spill)
+    generated = result.path()[1:]
+    mean = sum(node.entropy for node in generated) / len(generated) if generated else 0.0
+    wrote = f" · wrote {args.out}" if args.out else ""
+    if args.out:
+        result.save(args.out)
+    print(f"{len(generated)} tokens · {mean:.2f} bits mean entropy{wrote}")
+    return 0
+
+
+def _diff(args: argparse.Namespace) -> int:
+    diff = diff_paths(load_trace(args.a), load_trace(args.b),
+                      node_a=args.node_a, node_b=args.node_b)
+    if args.json:
+        print(json.dumps(asdict(diff), default=str, indent=2))
+    else:
+        print(divergence_summary(diff))
+    return 0 if diff.first_divergence is None else 1
+
+
+def _assert(args: argparse.Namespace) -> int:
+    result = assert_trace(args.trace, model=args.model, at=args.at)
+    if result.ok:
+        print(f"trace ok: {result.checked} steps replayed, tokens identical")
+        return 0
+    print(result.mismatch)
+    return 1
+
+
+def _active_chain(payload: dict) -> list[dict]:
+    """Root-first node dicts of the trace's active branch (its recorded path)."""
+    nodes = payload["nodes"]
+    by_id = {node["node_id"]: node for node in nodes}
+    cursor = payload.get("active_node_id")
+    if cursor is None:
+        tips = [node["node_id"] for node in nodes
+                if not any(other.get("parent_id") == node["node_id"] for other in nodes)]
+        if len(tips) != 1:
+            raise ValueError(f"trace has {len(tips)} tips and no active node: {tips}")
+        cursor = tips[0]
+    chain: list[dict] = []
+    while cursor is not None:
+        if cursor not in by_id:
+            raise ValueError(f"node {cursor!r} names a missing parent")
+        chain.append(by_id[cursor])
+        cursor = by_id[cursor].get("parent_id")
+    return list(reversed(chain))
+
+
+def _fork(args: argparse.Namespace) -> int:
+    payload = load_trace(args.trace)
+    replay = _active_chain(payload)
+    known = {node["node_id"] for node in payload["nodes"]}
+    if args.node not in known:
+        raise ValueError(f"trace has no node {args.node!r}; known ids: {sorted(known)[:8]}")
+    meta = read_meta(args.trace)
+    cfg = SamplerConfig(**payload["nodes"][0]["cfg"])
+    n_ctx = int(meta.get("n_ctx", 2048))
+    n_seq_max = int(meta.get("n_seq_max", 4))
+    with _spill() as spill, Session(model=args.model,
+                                    prompt_tokens=payload["prompt_tokens"],
+                                    cfg=cfg, max_tokens=None, n_ctx=n_ctx,
+                                    n_seq_max=n_seq_max, spill_dir=spill) as session:
+        # Replay the whole recorded branch (ids are deterministic), so the exported
+        # trace keeps the original continuation and gains the fork beside it.
+        session.run(len(replay) - 1)
+        child = session.fork(args.node, args.token)
+        grown = session.run(args.tokens)
+        if args.out:
+            session.export(args.out)
+    forced = (f"{child.forced_token_id} (forced) "
+              if child.forced_token_id is not None else "")
+    print("branch: " + forced + " ".join(f"{node.token_id}:{node.token_text.strip()!r}"
+                                         for node in [child, *grown]))
+    if args.out:
+        print(f"wrote {args.out}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except TraceMismatch as exc:
+        print(f"rewindllm: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        print(f"rewindllm: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

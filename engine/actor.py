@@ -453,7 +453,8 @@ class SessionCore:
         path = Path(path)
         wire = self._tree.to_wire()
         if path.suffix == ".json":
-            write_json(wire, path)
+            write_json(wire, path, meta={"model_desc": self._model.desc,
+                                        "fingerprint": self._kv.fingerprint})
             rows = {"node": len(wire["nodes"]),
                     "candidate": sum(len(node["candidates"]) for node in wire["nodes"]),
                     "edge": len(wire["edges"])}

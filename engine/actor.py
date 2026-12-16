@@ -730,7 +730,16 @@ class EngineActor:
                 self._emit(StateEvent(core.state, core.active_node_id))
                 self._emit_done(core.done_reason or "done")
                 return
-            while core.can_step() and not self._pause.is_set() and not self._closed:
+            # A run must be visible *while* it happens. The client reads `state` to decide
+            # whether a stream is in flight, so announcing `running` only when the loop
+            # ends is how a session could look paused while it kept emitting tokens.
+            self._emit(StateEvent(core.state, core.active_node_id))
+            # The state is the authority, not the flag: a command that leaves the session
+            # paused stops the run even if the pause flag was never set (or was cleared
+            # by a later start). The flag is still what makes pause take effect before
+            # the next token boundary-free step.
+            while core.state == "running" and core.can_step() \
+                    and not self._pause.is_set() and not self._closed:
                 try:
                     event = core.step()
                 except Exception as exc:          # noqa: BLE001 — from core.step() only
@@ -758,10 +767,12 @@ class EngineActor:
             if cmd.node_id is None:
                 raise ValueError("resume_to requires node_id")
             self._emit(core.resume_to(cmd.node_id))
-            if core.state != "running":
-                self._emit(StateEvent(core.state, core.active_node_id))
-                if core.state == "done":
-                    self._emit_done(core.done_reason or "done")
+            # resume_to lands in `running` (or `done` when the budget is spent): always
+            # report it, or a client keeps showing `paused` while the core is steppable
+            # again — a session that silently inherits `running`.
+            self._emit(StateEvent(core.state, core.active_node_id))
+            if core.state == "done":
+                self._emit_done(core.done_reason or "done")
         elif cmd.op == "tree":
             self._emit(core.snapshot_tree())
             self._emit(core.telemetry())

@@ -26,14 +26,20 @@ here: the numbers must be what the process actually does.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import signal
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Callable
 
+import httpx
 import pytest
+import uvicorn
+import websockets
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -106,14 +112,21 @@ def client(model_path: Path, tmp_path_factory: pytest.TempPathFactory):
 
 
 @pytest.fixture(autouse=True)
-def _no_sessions(client: TestClient):
+def _no_sessions(request: pytest.FixtureRequest):
     """Drop whatever a test left behind; stop a leaked actor so nothing can segfault.
 
     The assertion that DELETE joined its thread lives in the test that can leak one
     (``test_delete_while_stream_open_closes_socket_and_thread``); this fixture only
     guarantees the interpreter survives long enough for that assertion to be reported.
+
+    It reads the ``client`` value from the test instead of requesting the fixture, so a
+    live-server test (which runs first, with its own model) never instantiates the
+    module's second model.
     """
     yield
+    client = request.node.funcargs.get("client")
+    if client is None:
+        return
     for session_id in list(client.app.state.sessions):
         assert client.delete(f"/sessions/{session_id}").status_code == 204
     for actor in list(client.app.state.actors):
@@ -132,6 +145,261 @@ def _create(client: TestClient, *, prompt: str = PROMPT,
 
 def _session(client: TestClient, session_id: str):
     return client.app.state.sessions[session_id]
+
+
+# -- a real TCP server, for the tests that need a socket they can kill --------
+FRAME_TIMEOUT = 10.0
+
+
+@dataclass
+class LiveServer:
+    base_url: str
+    ws_url: str
+    app: Any
+
+
+@pytest.fixture()
+def live_server(model_path: Path, tmp_path: Path) -> LiveServer:
+    """A real uvicorn server on a thread, so a test can abort a TCP connection.
+
+    Function-scoped on purpose: the module-scoped ``client`` keeps its own model alive
+    for the rest of the file, and two 576 MiB models at once would blow the budget.
+    These tests run first, so only one model is ever resident.
+    """
+    app = create_app(model_path=model_path, max_sessions=1,
+                     spill_dir=tmp_path / "live-spill")
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0,
+                                           log_level="warning", access_log=False,
+                                           timeout_graceful_shutdown=5))
+    thread = threading.Thread(target=server.run, name="server-live", daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 30.0
+    while not server.started:
+        assert thread.is_alive(), "the uvicorn thread died before it started"
+        assert time.monotonic() < deadline, "uvicorn never reported started"
+        time.sleep(0.01)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    live = LiveServer(f"http://127.0.0.1:{port}", f"ws://127.0.0.1:{port}", app)
+    while True:
+        try:
+            if httpx.get(live.base_url + "/healthz", timeout=2.0).status_code == 200:
+                break
+        except httpx.HTTPError:
+            pass
+        assert time.monotonic() < deadline, "/healthz never answered"
+        time.sleep(0.05)
+    try:
+        yield live
+    finally:
+        server.should_exit = True
+        thread.join(15)
+        assert not thread.is_alive(), "the uvicorn thread outlived its test"
+        leaked = [t.name for t in threading.enumerate() if t.name == "rewindllm-actor"]
+        assert leaked == [], f"actor threads outlived the live server: {leaked}"
+
+
+async def _live_create(http: httpx.AsyncClient, max_tokens: int = 200) -> str:
+    response = await http.post("/sessions", json={
+        "prompt": PROMPT, "n_ctx": N_CTX, "n_seq_max": N_SEQ_MAX,
+        "max_tokens": max_tokens, "cfg": {"temperature": 0}})
+    assert response.status_code == 201, response.text
+    return response.json()["session_id"]
+
+
+async def _live_recv(ws: Any, timeout: float = FRAME_TIMEOUT) -> dict:
+    try:
+        return json.loads(await asyncio.wait_for(ws.recv(), timeout))
+    except asyncio.TimeoutError:
+        raise AssertionError(f"no frame within {timeout:.1f}s") from None
+
+
+async def _live_until(ws: Any, predicate: Callable[[dict], bool],
+                      timeout: float = FRAME_TIMEOUT) -> dict:
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, f"no matching frame within {timeout:.1f}s"
+        frame = await _live_recv(ws, remaining)
+        if predicate(frame):
+            return frame
+
+
+async def _live_idle(ws: Any, window: float) -> list[dict]:
+    """Every frame until the socket is silent for ``window`` seconds."""
+    frames: list[dict] = []
+    deadline = time.monotonic() + window
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return frames
+        try:
+            frames.append(json.loads(await asyncio.wait_for(ws.recv(), remaining)))
+        except asyncio.TimeoutError:
+            return frames
+
+
+# -- Bug A: a session must not wedge when its only client dies ----------------
+def test_session_survives_an_abruptly_killed_stream(live_server: LiveServer) -> None:
+    with _deadline(120.0):          # a loaded box decodes slowly; the awaits are bounded
+        asyncio.run(_abrupt_kill(live_server))
+
+
+async def _abrupt_kill(live: LiveServer) -> None:
+    async with httpx.AsyncClient(base_url=live.base_url, timeout=15.0) as http:
+        session_id = await _live_create(http)
+        ws = await websockets.connect(f"{live.ws_url}/sessions/{session_id}/stream"
+                                      "?since_seq=-1")
+        await ws.send(json.dumps({"op": "start"}))
+        nodes = 0
+        while nodes < 3:
+            if (await _live_recv(ws))["type"] == "node":
+                nodes += 1
+        ws.transport.abort()              # a dead TCP connection, no close handshake
+        started = time.monotonic()
+        assert (await http.get(f"/sessions/{session_id}", timeout=2.0)).status_code == 200
+        assert (await http.get(f"/sessions/{session_id}/tree",
+                               timeout=2.0)).status_code == 200
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0, f"the session answered in {elapsed:.2f}s after the kill"
+        async with websockets.connect(
+                f"{live.ws_url}/sessions/{session_id}/stream?since_seq=-1") as again:
+            await again.send(json.dumps({"op": "start"}))
+            live_nodes = 0
+            while live_nodes < 2:
+                if (await _live_recv(again))["type"] == "node":
+                    live_nodes += 1
+        assert (await http.delete(f"/sessions/{session_id}")).status_code == 204
+        print(f"\nABORT: two GETs answered in {elapsed * 1000:.0f} ms after "
+              f"transport.abort(); a new socket streamed {live_nodes} nodes")
+
+
+# -- Bug B: a pause must hold, and it must be visible while it does ----------
+def test_a_paused_session_emits_no_nodes_until_explicitly_asked(
+        live_server: LiveServer) -> None:
+    with _deadline(120.0):          # three trials, each with a 1.5 s silence window
+        asyncio.run(_pause_invariant(live_server))
+
+
+async def _pause_invariant(live: LiveServer) -> None:
+    lates: list[int] = []
+    async with httpx.AsyncClient(base_url=live.base_url, timeout=10.0) as http:
+        for _trial in range(3):
+            session_id = await _live_create(http, max_tokens=16)
+            try:
+                async with websockets.connect(
+                        f"{live.ws_url}/sessions/{session_id}/stream?since_seq=-1") as ws:
+                    await ws.send(json.dumps({"op": "start"}))
+                    nodes = 0
+                    while nodes < 3:
+                        if (await _live_recv(ws))["type"] == "node":
+                            nodes += 1
+                    await ws.send(json.dumps({"op": "pause"}))
+                    late = 0
+                    while True:
+                        frame = await _live_recv(ws)
+                        if frame["type"] == "node":
+                            late += 1
+                        if frame["type"] == "state" and frame["state"] == "paused":
+                            break
+                    idle = await _live_idle(ws, 1.5)
+                    assert [f for f in idle if f["type"] == "node"] == [], idle
+                    assert late <= 1, f"pause let {late} nodes through"
+
+                    tree = (await http.get(f"/sessions/{session_id}/tree")).json()
+                    parent = next(n for n in tree["nodes"] if n["node_id"] == "n0002")
+                    chosen = min(parent["candidates"],
+                                 key=lambda c: (c["prob"], c["token_id"]))
+                    await ws.send(json.dumps({"op": "fork", "node_id": "n0002",
+                                              "token_id": chosen["token_id"]}))
+                    forked = await _live_idle(ws, 0.6)
+                    assert len([f for f in forked if f["type"] == "node"]) <= 1, forked
+                    assert not [f for f in forked
+                                if f["type"] == "state" and f["state"] != "paused"], forked
+                    state = (await http.get(f"/sessions/{session_id}")).json()["state"]
+                    assert state == "paused", state
+                    lates.append(late)
+            finally:
+                assert (await http.delete(f"/sessions/{session_id}")).status_code == 204
+    print(f"\nPAUSE: late-node counts over 3 trials {lates}; nodes after the paused "
+          f"state: 0; fork while paused: 1 node, state still 'paused'")
+
+
+def test_a_run_announces_running_before_its_first_token(
+        live_server: LiveServer) -> None:
+    """A client must never believe `paused` while the loop is emitting tokens."""
+    with _deadline(120.0):
+        asyncio.run(_run_announces(live_server))
+
+
+async def _run_announces(live: LiveServer) -> None:
+    async with httpx.AsyncClient(base_url=live.base_url, timeout=10.0) as http:
+        session_id = await _live_create(http, max_tokens=8)
+        try:
+            async with websockets.connect(
+                    f"{live.ws_url}/sessions/{session_id}/stream?since_seq=-1") as ws:
+                await _live_idle(ws, 0.3)                 # the create replay
+                await ws.send(json.dumps({"op": "start"}))
+                frames: list[dict] = []
+                while True:
+                    frame = await _live_recv(ws)
+                    frames.append(frame)
+                    if frame["type"] == "node":
+                        break
+                states = [f["state"] for f in frames if f["type"] == "state"]
+                assert states, f"no state frame before the first token: {frames}"
+                assert states[-1] == "running", frames
+                assert frames[-1]["type"] == "node"
+                print(f"\nRUN: state {states!r} announced before the first of {8} tokens")
+        finally:
+            assert (await http.delete(f"/sessions/{session_id}")).status_code == 204
+
+
+def test_resume_to_reports_the_state_it_lands_in(live_server: LiveServer) -> None:
+    """resume_to lands in `running`; a client that only sees nodes would stay `paused`."""
+    with _deadline(120.0):
+        asyncio.run(_resume_to_state(live_server))
+
+
+async def _resume_to_state(live: LiveServer) -> None:
+    async with httpx.AsyncClient(base_url=live.base_url, timeout=10.0) as http:
+        session_id = await _live_create(http, max_tokens=16)
+        try:
+            async with websockets.connect(
+                    f"{live.ws_url}/sessions/{session_id}/stream?since_seq=-1") as ws:
+                await _live_idle(ws, 0.3)
+                for _ in range(3):
+                    await ws.send(json.dumps({"op": "step"}))
+                    await _live_until(ws, lambda f: f["type"] == "node")
+                await ws.send(json.dumps({"op": "pause"}))
+                await _live_until(ws, lambda f: f["type"] == "state" and
+                                  f["state"] == "paused")
+                await ws.send(json.dumps({"op": "resume_to", "node_id": "n0002"}))
+                await _live_until(ws, lambda f: f["type"] == "node", 10.0)
+                state = await _live_until(ws, lambda f: f["type"] == "state", 5.0)
+                assert state["state"] == "running", state
+                print(f"\nRESUME_TO: state={state['state']!r} reported with the replay")
+        finally:
+            assert (await http.delete(f"/sessions/{session_id}")).status_code == 204
+
+
+def test_a_dead_pump_cannot_wedge_the_actor(client: TestClient) -> None:
+    """Kill the pump outright: the supervisor must bring it back before anything waits."""
+    with _deadline():
+        session_id = _create(client, max_tokens=200)["session_id"]
+        session = _session(client, session_id)
+        pump = getattr(session, "pump_task", None) or session.pump
+        client.portal.call(pump.cancel)
+        started = time.monotonic()
+        response = client.get(f"/sessions/{session_id}/tree")
+        elapsed = time.monotonic() - started
+        assert response.status_code == 200, response.text
+        assert elapsed < 2.0, f"GET /tree took {elapsed:.2f}s with a dead pump"
+        assert server_app.PUMP_RESTARTS.count(session_id) >= 1, \
+            "the supervisor did not restart the pump"
+        assert session.pump_task is not None and not session.pump_task.done()
+        assert client.delete(f"/sessions/{session_id}").status_code == 204
+        print(f"\nDEAD PUMP: GET /tree answered in {elapsed * 1000:.0f} ms after cancel(); "
+              f"restarts={server_app.PUMP_RESTARTS.count(session_id)}")
 
 
 # -- REST: create / list / tree / node / delete ------------------------------

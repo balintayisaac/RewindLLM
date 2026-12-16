@@ -147,7 +147,8 @@ class Session:
     tasks: set[asyncio.Task] = field(default_factory=set)
     waiters: list[tuple[Callable[[Any], bool], asyncio.Future, int]] = field(
         default_factory=list)
-    pump: asyncio.Task | None = None
+    pump: asyncio.Task | None = None            # the supervisor
+    pump_task: asyncio.Task | None = None       # the pump it is currently running
     last_seq: int = -1
     node_count: int = 0
     telemetry: TelemetryEvent | None = None
@@ -168,45 +169,85 @@ async def _close_socket(websocket: WebSocket, code: int) -> None:
 
 
 # -- per-session event pump -------------------------------------------------
+#: How long the supervisor waits before restarting a pump that died.
+PUMP_RESTART_DELAY = 0.01
+#: Test hook / self-check: every pump the supervisor started and stopped.
+PUMP_RESTARTS: list[str] = []
+
+
+def _fan_out(session: Session, event: AnyEvent) -> None:
+    """Ring buffer, waiters and client queues: never blocks on a slow client."""
+    session.buffer.append(event)
+    session.last_seq = max(session.last_seq, event.seq)
+    if isinstance(event, NodeEvent):
+        session.node_count += 1
+    elif isinstance(event, TreeEvent):
+        session.node_count = len(event.tree["nodes"])
+    elif isinstance(event, TelemetryEvent):
+        session.telemetry = event
+    for waiter in list(session.waiters):
+        match, future, baseline = waiter
+        if event.seq <= baseline or future.done():
+            continue
+        if isinstance(event, ErrorEvent):
+            # Never wait out the timeout for a command the actor just refused.
+            future.set_exception(EngineRequestError(event.kind, event.message))
+            session.waiters.remove(waiter)
+        elif match(event):
+            future.set_result(event)
+            session.waiters.remove(waiter)
+    for queue, websocket in list(session.clients.items()):
+        try:
+            queue.put_nowait(event)
+        except asyncio.QueueFull:
+            session.clients.pop(queue, None)
+            logger.warning("session %s: closing a client whose queue is full "
+                           "(%d events undelivered)",
+                           session.session_id, CLIENT_QUEUE_MAXLEN)
+            task = asyncio.create_task(_close_socket(websocket, 1008))
+            session.tasks.add(task)
+            task.add_done_callback(session.tasks.discard)
+
+
 async def _pump(session: Session) -> None:
-    """Drain the actor's bounded queue forever; never lets the worker block."""
-    try:
-        while True:
-            event = await session.actor.events.get()
-            session.buffer.append(event)
-            session.last_seq = max(session.last_seq, event.seq)
-            if isinstance(event, NodeEvent):
-                session.node_count += 1
-            elif isinstance(event, TreeEvent):
-                session.node_count = len(event.tree["nodes"])
-            elif isinstance(event, TelemetryEvent):
-                session.telemetry = event
-            for waiter in list(session.waiters):
-                match, future, baseline = waiter
-                if event.seq <= baseline or future.done():
-                    continue
-                if isinstance(event, ErrorEvent):
-                    # Never wait out the timeout for a command the actor just refused.
-                    future.set_exception(EngineRequestError(event.kind, event.message))
-                    session.waiters.remove(waiter)
-                elif match(event):
-                    future.set_result(event)
-                    session.waiters.remove(waiter)
-            for queue, websocket in list(session.clients.items()):
-                try:
-                    queue.put_nowait(event)
-                except asyncio.QueueFull:
-                    session.clients.pop(queue, None)
-                    logger.warning("session %s: closing a client whose queue is full "
-                                   "(%d events undelivered)",
-                                   session.session_id, CLIENT_QUEUE_MAXLEN)
-                    task = asyncio.create_task(_close_socket(websocket, 1008))
-                    session.tasks.add(task)
-                    task.add_done_callback(session.tasks.discard)
-    except asyncio.CancelledError:
-        raise
-    except Exception:                     # noqa: BLE001 — a dead pump must be loud
-        logger.exception("event pump died for session %s", session.session_id)
+    """Drain the actor's bounded queue forever; never lets the worker block.
+
+    This task is the **only** consumer of ``actor.events``, and it exists for the
+    session's whole life — not for as long as a client is connected. If it stopped,
+    the worker would eventually block in ``_emit`` (the queue is bounded) and every
+    command on the session would time out: "no client" and "consumer died" must never
+    be the same thing from the worker's side.
+    """
+    while True:
+        event = await session.actor.events.get()
+        try:
+            _fan_out(session, event)
+        except Exception:                    # noqa: BLE001 — one bad event is not the end
+            logger.exception("session %s: dropped event %s after a fan-out failure",
+                             session.session_id, getattr(event, "seq", "?"))
+
+
+async def _supervise(session: Session) -> None:
+    """Keep exactly one pump running for the session's life; restart it if it dies."""
+    while True:
+        task = asyncio.create_task(_pump(session))
+        session.pump_task = task
+        try:
+            await task
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                task.cancel()                # shutting the session down: take the pump too
+                raise
+            logger.warning("session %s: pump was cancelled; restarting it",
+                           session.session_id)
+            PUMP_RESTARTS.append(session.session_id)
+        except Exception:                    # noqa: BLE001 — the pump must never stay dead
+            logger.exception("session %s: pump died; restarting it", session.session_id)
+            PUMP_RESTARTS.append(session.session_id)
+        else:
+            logger.error("session %s: pump returned; restarting it", session.session_id)
+            PUMP_RESTARTS.append(session.session_id)
+        await asyncio.sleep(PUMP_RESTART_DELAY)
 
 
 async def _request(session: Session, command: Command, match: Callable[[Any], bool],
@@ -232,12 +273,15 @@ async def _shutdown_session(session: Session) -> None:
             with contextlib.suppress(Exception):
                 await socket.close(code=1001)
         session.sockets.clear()
-        if session.pump is not None:
-            session.pump.cancel()
-            # A pump that already died must not take the shutdown path with it.
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await session.pump
-            session.pump = None
+        for task in (session.pump, session.pump_task):
+            if task is not None:
+                task.cancel()
+        for task in (session.pump, session.pump_task):
+            if task is not None:
+                # A pump that already died must not take the shutdown path with it.
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        session.pump = session.pump_task = None
     finally:
         await asyncio.to_thread(session.actor.stop, REQUEST_TIMEOUT)
 
@@ -392,7 +436,7 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
                               model_desc=app.state.model_desc, n_ctx=n_ctx,
                               n_seq_max=n_seq_max,
                               buffer=deque(maxlen=settings.buffer_maxlen))
-            session.pump = asyncio.create_task(_pump(session))
+            session.pump = asyncio.create_task(_supervise(session))
             try:
                 # Prefill now (the root node is what /tree shows), then park the session in
                 # `paused`: cells are ready and nothing is generating. `running` would be a

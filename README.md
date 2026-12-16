@@ -79,8 +79,8 @@ per-token logits with entropy, REST + WebSocket control, JSON/SQLite export.
 ## Quickstart
 
 ```bash
-git clone https://github.com/isaacbalintay/rewindllm
-cd rewindllm
+git clone https://github.com/balintayisaac/RewindLLM
+cd RewindLLM
 make all          # venv + pinned llama.cpp b6500 + 644 MB test GGUF + UI build
 make demo         # serves UI and API on http://127.0.0.1:8000
 ```
@@ -102,6 +102,65 @@ The KV budget is computed as `2 · n_layer · n_head_kv · head_dim · 2` bytes 
 cross-checked against what the library actually reports at runtime. The measurement wins — GQA,
 sliding-window and MLA models do not fit a single formula, so the server refuses a geometry whose
 predicted cache exceeds the ceiling instead of discovering it as an OOM.
+
+## Use it as a library
+
+Everything the UI does is available from Python, on your own thread, without a
+server. `Session` is a context manager over the same engine the debugger uses:
+
+```python
+from rewindllm import Session, trace
+
+with Session(model=".models/qwen2.5-0.5b-instruct-q8_0.gguf",
+             prompt="Explain KV cache briefly.",
+             max_tokens=32) as s:
+    steps = s.run()                     # greedy by default: fast and deterministic
+    print([(st.token_id, st.token_text) for st in steps[:4]])
+    blob = s.path()[-3]                 # a node three steps back
+    child = s.fork(blob.node_id, 11477) # force a token the model would not pick
+    print(child.token_text, child.pos)
+```
+
+Same thing from the shell:
+
+```console
+$ rewindllm run --prompt "Explain KV cache briefly." --tokens 6 --out trace.json
+6 tokens · 5.39 bits mean entropy · wrote trace.json
+
+$ rewindllm fork trace.json --node n0006 --token 11477 --tokens 4
+branch: 11477 (forced) 315:'of' 264:'a' 25079:'kingdom' 2598:'called'
+
+$ rewindllm diff a.json b.json
+token prefix 4/9 steps, first difference at step 4 (diverged)
+  A 32976 ' vibrant'  prob 0.00252885
+  B 6822 ' bound'    prob 0.00160006
+logit |delta|: max 9.79744 at step 5, mean 2.20652
+```
+
+## Assert a trace in CI
+
+A trace is a recording of what the model actually did: prompt, sampler config,
+and per-step token, probability, entropy, candidate list and RNG state. Replaying
+it from that record turns "the output changed" into a failing test with a step
+number:
+
+```console
+$ rewindllm assert trace.json
+trace ok: 7 steps replayed, tokens identical
+
+$ rewindllm assert tampered.json
+step 3 (pos 7): token 324 != 323
+# exit 1
+```
+
+Exit codes are meant for CI: `0` identical, `1` diverged, `2` cannot be checked
+(the trace was made against a different model fingerprint, or its path contains a
+forced token that was never sampled, so there is nothing to re-derive). A
+fingerprint mismatch is caught **before any decode** — it names both digests and
+the geometry rather than reporting a spurious divergence.
+
+That is the whole point of the project in one line: a generation becomes a
+fixture you can diff, assert, and rewind.
 
 ## How it works
 

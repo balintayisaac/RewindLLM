@@ -1,0 +1,61 @@
+# Changelog
+
+Every change that a user of RewindLLM can notice goes here, in the same "what's new" shape app
+stores use: short, concrete, no internal jargon. The README links to this file, and each GitHub
+release copies its version's section verbatim, so the repo page and the release page never drift.
+
+Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [SemVer](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- **Trace diff** — compare two exported traces side by side: the first step where they diverge, the
+  tokens each branch chose, and the logit delta at that step. Works on traces from the same model
+  (prompt or sampler change) or, once a second model is available, across models.
+- **`rewindllm` command** — a console entry point so traces can be produced and asserted without
+  starting the server.
+
+### Fixed
+
+- A session whose client vanished mid-stream could stop answering commands until the server was
+  restarted. Each session now owns a pump that drains its event stream whether or not anyone is
+  watching, so a dead socket costs one dropped stream, not the session.
+- Pausing a running stream could overshoot the whole token budget if a fork arrived at the same
+  moment. A paused session now stays paused until you ask it to continue.
+
+## [0.1.0] — 2026-12-16
+
+First public release. Local-only: no cloud, no GPU, no API key.
+
+### Added
+
+- **Rewind to any token.** Restoring the KV cache for a historical token takes ~0.07 ms and does not
+  re-run the prompt. Verified bit-exact: the logits after a rewind are identical in all 151,936
+  positions, not merely close.
+- **Fork a branch from any token**, including candidates the model rated at 0.05%. Each fork gets its
+  own KV history; the branch you forked from is untouched and still reachable.
+- **Per-token telemetry**: the selected token's id, text and byte representation, the top-10
+  candidates with raw logits, model probabilities and log-probabilities, and the Shannon entropy of
+  the model's own next-token distribution at that step.
+- **Entropy heatmap** in the token stream: certain tokens green, ambiguous ones amber to red. The
+  entropy value is always printed next to the colour, because colour alone is not a measurement.
+- **Logit inspector** with a probability bar chart; clicking any candidate rewinds to that step and
+  continues from the token you chose.
+- **Branch tree (DAG)** with one lane per branch, instant switching, and side-by-side branch
+  inspection.
+- **REST + WebSocket API**: create a session, stream tokens with their full logit payloads, pause,
+  step one token, rewind, fork, export. Reconnects replay from where you left off.
+- **Export to JSON or SQLite** with a pinned schema, including sampler configuration and RNG state,
+  so a trace is enough to reproduce a branch later.
+- **One-command setup**: `make all` fetches the pinned llama.cpp build, the 644 MiB test model, and
+  the UI, then builds everything. `make doctor` reports exactly what is installed.
+
+### Notes
+
+- The engine pins llama.cpp **b6500**. Newer builds deprecate `llama_decode` in favour of
+  `llama_process`; the pinned build is deliberate and its hashes are verified on every fetch.
+- LZ4 is used to frame snapshots, not to shrink them: measured 1.00× on real KV data. Snapshot
+  budgets are quoted at raw size.
+- The bundled 0.5B model is a *gate* model, not a good writer. It exists so the gates run in seconds
+  on a laptop; `REWINDLLM_MODEL` points the same UI at any GGUF you own.

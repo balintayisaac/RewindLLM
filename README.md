@@ -40,6 +40,15 @@ is a state restore at **0.07 ms**, not a re-prompt.
 | deterministic replay | ✗ | ✗ | ✓ bit-exact |
 | runs on CPU, no cloud | ✓ | ✓ | ✓ |
 
+## What's new
+
+Short, user-facing notes live in [`CHANGELOG.md`](CHANGELOG.md) — the same shape an app store uses,
+so it answers "what changed since I last looked" without reading commit titles. Each GitHub release
+copies its version's section verbatim.
+
+**0.1.0** — first public release: bit-exact rewind to any token, branching forks of a real KV cache,
+per-token logits with entropy, REST + WebSocket control, JSON/SQLite export.
+
 ## What you can do with it
 
 - **Watch the model hesitate.** Every token is a pill coloured by Shannon entropy over the native

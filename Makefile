@@ -1,23 +1,26 @@
 PY ?= .venv/bin/python
 UV ?= uv
-MODEL ?= /home/isaacb/Syntara/models/syntara-draft-0.5b-q8_0.gguf
+HOST ?= 127.0.0.1
+PORT ?= 8000
 
-.PHONY: help setup llama test test-all gate bench dev ui-install ui-dev ui-build clean
-
-# NOTE: bench/dev/ui-* target files arrive in Tasks 9, 12 and 17. They are listed here so the
-# command surface is fixed early; until then those targets fail with "no such file", which is
-# expected and not a defect.
+.PHONY: help setup all llama model test test-all bench dev ui-install ui-build demo clean
 
 help:
-	@echo "setup       create .venv and install dependencies"
-	@echo "llama       fetch/verify the pinned llama.cpp b6500 bundle"
-	@echo "test        run the suite without the slow gates (default)"
-	@echo "test-all    run everything, including the slow 4096-token gate"
-	@echo "bench       print snapshot/restore latency table"
-	@echo "dev         run the API server"
-	@echo "ui-install  npm install for ui/"
-	@echo "ui-dev      run the Vite dev server"
-	@echo "ui-build    typecheck + build the UI"
+	@echo "make all        setup + pinned llama.cpp + gate model + UI build (first run)"
+	@echo "make setup      create .venv and install pinned dependencies"
+	@echo "make llama      fetch/verify the pinned llama.cpp b6500 bundle (~12 MB)"
+	@echo "make model      fetch the test GGUF (~644 MB, sha256-checked)"
+	@echo "make test       run the suite without the slow gates (default)"
+	@echo "make test-all   run everything, including the slow 4096-token gate"
+	@echo "make bench      print the snapshot/restore latency table"
+	@echo "make dev        run the API server on $(HOST):$(PORT)"
+	@echo "make ui-install npm install for ui/"
+	@echo "make ui-dev     run the Vite dev server (proxies /api to :8000)"
+	@echo "make ui-build   typecheck + build the UI into ui/dist"
+	@echo "make demo       build the UI, then serve app + API from one port"
+	@echo "make clean      remove caches and build output"
+
+all: setup llama model ui-build
 
 setup:
 	$(UV) venv --python 3.14
@@ -26,17 +29,20 @@ setup:
 llama:
 	bash scripts/fetch_llama.sh
 
+model:
+	bash scripts/fetch_model.sh
+
 test:
-	REWINDLLM_MODEL=$(MODEL) $(PY) -m pytest
+	$(PY) -m pytest
 
 test-all:
-	REWINDLLM_MODEL=$(MODEL) $(PY) -m pytest -o addopts="--strict-markers"
+	$(PY) -m pytest -o addopts="--strict-markers"
 
 bench:
-	REWINDLLM_MODEL=$(MODEL) $(PY) scripts/bench_restore.py
+	$(PY) scripts/bench_restore.py
 
 dev:
-	REWINDLLM_MODEL=$(MODEL) $(PY) -m server.main
+	REWINDLLM_HOST=$(HOST) REWINDLLM_PORT=$(PORT) $(PY) -m server.main
 
 ui-install:
 	cd ui && npm install
@@ -47,5 +53,9 @@ ui-dev:
 ui-build:
 	cd ui && npm run build
 
+demo: ui-build
+	@echo "serving the built UI and the API on http://$(HOST):$(PORT)"
+	REWINDLLM_HOST=$(HOST) REWINDLLM_PORT=$(PORT) $(PY) -m server.main
+
 clean:
-	rm -rf .pytest_cache .ruff_cache engine/__pycache__ server/__pycache__ tests/__pycache__
+	rm -rf .pytest_cache .ruff_cache engine/__pycache__ server/__pycache__ tests/__pycache__ ui/dist

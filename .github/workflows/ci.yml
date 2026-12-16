@@ -1,0 +1,68 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    name: engine + gates (py3.14)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+          enable-cache: true
+
+      # The pinned llama.cpp bundle (12 MB) and the test GGUF (644 MB) are keyed on
+      # the digests that scripts/fetch_*.sh verify, so a cache hit is still verified.
+      - name: cache pinned artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/llama-b6500
+            third_party/downloads
+            .models
+          key: llama-b6500-${{ runner.os }}-716803084e56-qwen25-05b-q8-ca59ca7f13d0
+
+      - name: install dependencies
+        run: make setup
+
+      - name: fetch llama.cpp b6500 + headers
+        run: make llama
+
+      - name: fetch test model
+        run: make model
+
+      - name: unit + gate tests
+        run: make test
+
+      - name: slow gates
+        run: make test-all
+
+  ui:
+    name: ui build (node 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: cd ui && npm ci
+      - run: cd ui && npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
+          retention-days: 7

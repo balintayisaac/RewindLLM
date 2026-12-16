@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="RewindLLM mark: a token chain that forks and rewinds">
+  <defs>
+    <linearGradient id="g-chain" gradientUnits="userSpaceOnUse" x1="136" y1="300" x2="376" y2="300">
+      <stop offset="0" stop-color="#34d399"/><stop offset="0.5" stop-color="#2dd4bf"/><stop offset="1" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="g-pivot" gradientUnits="userSpaceOnUse" x1="196" y1="272" x2="316" y2="328">
+      <stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#2dd4bf"/>
+    </linearGradient>
+    <linearGradient id="g-right" gradientUnits="userSpaceOnUse" x1="376" y1="278" x2="448" y2="322">
+      <stop offset="0" stop-color="#fb7185"/><stop offset="1" stop-color="#f472b6"/>
+    </linearGradient>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <rect width="512" height="512" rx="112" fill="#0b0f14"/>
+  <g fill="#1c2833">
+    <circle cx="64" cy="64" r="3"/><circle cx="160" cy="64" r="3"/><circle cx="256" cy="64" r="3"/><circle cx="352" cy="64" r="3"/><circle cx="448" cy="64" r="3"/>
+    <circle cx="64" cy="448" r="3"/><circle cx="160" cy="448" r="3"/><circle cx="256" cy="448" r="3"/><circle cx="352" cy="448" r="3"/><circle cx="448" cy="448" r="3"/>
+  </g>
+
+  <!-- chain -->
+  <g transform="translate(0 -26)" stroke="url(#g-chain)" stroke-width="13" stroke-linecap="round">
+    <line x1="156" y1="300" x2="196" y2="300"/>
+    <line x1="316" y1="300" x2="376" y2="300"/>
+  </g>
+
+  <!-- rewind loop: leaves the pivot, arcs over, returns into the right token -->
+  <g transform="translate(0 -26)"><path d="M290 274 C 316 196, 404 200, 414 274"
+        stroke="#fb7185" stroke-width="9" stroke-linecap="round" fill="none"
+        stroke-dasharray="16 11" filter="url(#glow)" opacity="0.95"/>
+  <path d="M414 278 l -17 12 M414 278 l 12 -14" stroke="#fb7185" stroke-width="9"
+        stroke-linecap="round" fill="none"/></g>
+
+  <!-- tokens -->
+  <g transform="translate(0 -26)"><rect x="64" y="280" width="74" height="40" rx="20" fill="#1b5e4a"/>
+  <rect x="196" y="272" width="120" height="56" rx="28" fill="url(#g-pivot)"/>
+  <rect x="376" y="278" width="88" height="44" rx="22" fill="url(#g-right)" opacity="0.85"/>
+
+  <!-- uncertainty gauge in the pivot -->
+  <g fill="#08312a" opacity="0.9">
+    <rect x="216" y="292" width="9" height="16" rx="3"/>
+    <rect x="232" y="285" width="9" height="30" rx="3"/>
+    <rect x="248" y="296" width="9" height="8" rx="3"/>
+    <rect x="264" y="299" width="9" height="3" rx="3"/>
+    <rect x="280" y="300" width="9" height="2" rx="3"/>
+  </g>
+  <rect x="304" y="282" width="3.5" height="38" rx="1.75" fill="#e6fff7" opacity="0.92"/></g>
+</svg>

@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="RewindLLM — time-travel debugging for local LLMs">
+  <defs>
+    <linearGradient id="b-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b0f14"/><stop offset="1" stop-color="#0f1822"/>
+    </linearGradient>
+    <linearGradient id="b-word" gradientUnits="userSpaceOnUse" x1="330" y1="0" x2="700" y2="0">
+      <stop offset="0" stop-color="#f8fafc"/><stop offset="1" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <linearGradient id="b-chain" gradientUnits="userSpaceOnUse" x1="156" y1="300" x2="376" y2="300">
+      <stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="b-pivot" gradientUnits="userSpaceOnUse" x1="196" y1="272" x2="316" y2="328">
+      <stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#2dd4bf"/>
+    </linearGradient>
+    <linearGradient id="b-right" gradientUnits="userSpaceOnUse" x1="376" y1="278" x2="464" y2="322">
+      <stop offset="0" stop-color="#fb7185"/><stop offset="1" stop-color="#f472b6"/>
+    </linearGradient>
+    <linearGradient id="b-rule" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1280" y2="0">
+      <stop offset="0" stop-color="#34d399"/><stop offset="0.5" stop-color="#fbbf24"/><stop offset="1" stop-color="#fb7185"/>
+    </linearGradient>
+    <radialGradient id="b-halo" cx="0.13" cy="0.45" r="0.42">
+      <stop offset="0" stop-color="#34d399" stop-opacity="0.14"/><stop offset="1" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="b-dots" width="34" height="34" patternUnits="userSpaceOnUse">
+      <circle cx="1.6" cy="1.6" r="1.6" fill="#1e2a36"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="360" fill="url(#b-bg)"/>
+  <rect width="1280" height="360" fill="url(#b-dots)"/>
+  <rect width="1280" height="360" fill="url(#b-halo)"/>
+  <rect x="0" y="356" width="1280" height="4" fill="url(#b-rule)"/>
+
+  <!-- mark, same geometry as assets/logo.svg -->
+  <g transform="translate(72 70) scale(0.43)">
+    <rect width="512" height="512" rx="112" fill="#0c1218" stroke="#1e2a36" stroke-width="3"/>
+    <g transform="translate(0 -26)"><g stroke="url(#b-chain)" stroke-width="13" stroke-linecap="round">
+      <line x1="156" y1="300" x2="196" y2="300"/>
+      <line x1="316" y1="300" x2="376" y2="300"/>
+    </g>
+    <path d="M290 274 C 316 196, 404 200, 414 274" stroke="#fb7185" stroke-width="9"
+          stroke-linecap="round" fill="none" stroke-dasharray="16 11"/>
+    <path d="M414 278 l -17 12 M414 278 l 12 -14" stroke="#fb7185" stroke-width="9"
+          stroke-linecap="round" fill="none"/>
+    <rect x="64" y="280" width="74" height="40" rx="20" fill="#1b5e4a"/>
+    <rect x="196" y="272" width="120" height="56" rx="28" fill="url(#b-pivot)"/>
+    <rect x="376" y="278" width="88" height="44" rx="22" fill="url(#b-right)" opacity="0.85"/>
+    <g fill="#08312a" opacity="0.9">
+      <rect x="216" y="292" width="9" height="16" rx="3"/>
+      <rect x="232" y="285" width="9" height="30" rx="3"/>
+      <rect x="248" y="296" width="9" height="8" rx="3"/>
+      <rect x="264" y="299" width="9" height="3" rx="3"/>
+      <rect x="280" y="300" width="9" height="2" rx="3"/>
+    </g>
+    <rect x="304" y="282" width="3.5" height="38" rx="1.75" fill="#e6fff7" opacity="0.92"/></g>
+  </g>
+
+  <text x="330" y="146" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Inter, Roboto, sans-serif"
+        font-size="74" font-weight="700" letter-spacing="-1.5" fill="url(#b-word)">Rewind<tspan fill="#34d399">LLM</tspan></text>
+
+  <text x="332" y="192" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Inter, Roboto, sans-serif"
+        font-size="26" fill="#94a3b8">time-travel debugging for local LLMs</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" fill="#cbd5e1">
+    <rect x="332" y="216" width="118" height="32" rx="16" fill="#122029" stroke="#25384a"/>
+    <text x="350" y="237">pause</text>
+    <rect x="462" y="216" width="122" height="32" rx="16" fill="#122029" stroke="#25384a"/>
+    <text x="480" y="237">logits</text>
+    <rect x="596" y="216" width="118" height="32" rx="16" fill="#122029" stroke="#25384a"/>
+    <text x="613" y="237">rewind</text>
+    <rect x="726" y="216" width="102" height="32" rx="16" fill="#1e1220" stroke="#4a2536"/>
+    <text x="745" y="237" fill="#fda4af">fork</text>
+  </g>
+
+  <text x="332" y="286" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+        font-size="14.5" fill="#64748b">151,936 logits · 12,288 B per token of KV · 0.07 ms rewind · no cloud</text>
+</svg>

@@ -1,0 +1,185 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="RewindLLM — time-travel debugging for local LLMs" width="880">
+</p>
+
+<p align="center">
+  <a href="https://github.com/isaacbalintay/rewindllm/actions"><img alt="ci" src="https://img.shields.io/badge/tests-200%20passing-34d399?style=flat-square"></a>
+  <img alt="python" src="https://img.shields.io/badge/python-3.14-3776ab?style=flat-square">
+  <img alt="backend" src="https://img.shields.io/badge/llama.cpp-b6500-8b5cf6?style=flat-square">
+  <img alt="gpu" src="https://img.shields.io/badge/GPU-none%20required-0ea5e9?style=flat-square">
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square"></a>
+</p>
+
+**Pause a local LLM in the middle of a sentence. Read every one of its 151,936 logits. Rewind the
+KV cache instead of re-prompting. Force a token the model would never pick, and keep both branches.**
+
+RewindLLM is a time-travel debugger for local inference. It drives `llama.cpp` directly — no chat
+wrapper, no hidden sampler — so the token stream, the probability distribution behind every token,
+and the exact cache state that produced it are all yours to inspect and rewind.
+
+<p align="center">
+  <img src="docs/assets/demo.svg" alt="Animated demo: tokens stream in, the run pauses, top-10 logits appear, a low-probability token is forced, and a new branch grows" width="880">
+</p>
+
+## Why this exists
+
+`llama-server` can save and restore a slot, but only at **prompt granularity**, into a file, one slot
+at a time. It will not tell you what the model thought at token 27, and it cannot fork. The Python
+bindings that do expose logits hardcode `seq_id = 0`, so a second branch means a second model.
+
+RewindLLM takes the other road: one context, `n_seq_max` sequences, and a KV manager that owns every
+mutation of the cache. A fork is a `seq_cp` plus one decode — **measured at 0.026 ms** — and a rewind
+is a state restore at **0.07 ms**, not a re-prompt.
+
+| | llama-server slots | llama-cpp-python | RewindLLM |
+|---|---|---|---|
+| per-token logits + entropy | ✗ | partial | ✓ |
+| rewind to token *t* | ✗ (prompt only) | ✗ | ✓ 0.07 ms |
+| fork a live run | ✗ | ✗ | ✓ |
+| branch tree / diffing | ✗ | ✗ | ✓ |
+| deterministic replay | ✗ | ✗ | ✓ bit-exact |
+| runs on CPU, no cloud | ✓ | ✓ | ✓ |
+
+## What you can do with it
+
+- **Watch the model hesitate.** Every token is a pill coloured by Shannon entropy over the native
+  distribution — green where it is sure, amber and red where the next word is genuinely open.
+- **Open any token.** The inspector shows the top-10 candidates with raw logits, probabilities and
+  log-probs, measured against a 0.9 ms budget per step.
+- **Force a different word.** Click a 0.05 %-probability candidate and the run forks there: the cache
+  is copied, the forced token is decoded, and generation continues on a new branch.
+- **Go back.** Rewind to any node and replay. Same tokens, bit for bit — the tests assert zero
+  differing floats across all 151,936 logits.
+
+<p align="center">
+  <img src="docs/assets/02-paused-stream.png" alt="A paused stream: entropy-coloured token pills, controls, and the branch graph" width="880">
+</p>
+<p align="center">
+  <img src="docs/assets/03-logit-inspector.png" alt="The inspector: top-10 candidate bars for a selected token, each clickable to fork" width="880">
+</p>
+
+<details>
+<summary>More screenshots</summary>
+
+| New session | Forked branch |
+|---|---|
+| <img src="docs/assets/01-new-session.png" alt="New session form" width="420"> | <img src="docs/assets/04-forked-branch.png" alt="A forked branch in the DAG view" width="420"> |
+
+</details>
+
+## Quickstart
+
+```bash
+git clone https://github.com/isaacbalintay/rewindllm
+cd rewindllm
+make all          # venv + pinned llama.cpp b6500 + 644 MB test GGUF + UI build
+make demo         # serves UI and API on http://127.0.0.1:8000
+```
+
+`make all` is three independent steps, so you can run them separately: `make setup`, `make llama`,
+`make model`. The llama.cpp bundle is pinned by sha256 and its ABI is checked at import time ([why
+b6500](docs/SUPPORT.md#why-b6500)). The test model is Qwen2.5-0.5B-Instruct q8_0 (644 MiB,
+sha256-verified) — small enough to run on a 4-core laptop with no GPU, and good enough to show real
+uncertainty before it starts repeating itself.
+
+**Bring your own GGUF.** RewindLLM reads architecture dimensions from the model itself, so any
+llama.cpp-loadable GGUF should work:
+
+```bash
+REWINDLLM_MODEL=/path/to/model.gguf make dev
+```
+
+The KV budget is computed as `2 · n_layer · n_head_kv · head_dim · 2` bytes per token, then
+cross-checked against what the library actually reports at runtime. The measurement wins — GQA,
+sliding-window and MLA models do not fit a single formula, so the server refuses a geometry whose
+predicted cache exceeds the ceiling instead of discovering it as an OOM.
+
+## How it works
+
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="Architecture: ctypes to libllama, KV manager owning all cache mutation, tracer, session tree, single actor thread, FastAPI websocket, React UI" width="920">
+</p>
+
+Three decisions carry the whole design:
+
+1. **ctypes straight into `libllama.so`, nothing in between.** The struct layouts are byte-asserted
+   against the pinned headers on import; a mismatch raises `ABIDrift` instead of corrupting memory.
+   Zero-Magic means every softmax, mask and byte offset is written down where you can read it.
+2. **The KV manager is the only thing allowed to touch the cache.** `decode`, `seq_rm`, `seq_cp`,
+   `restore` and `resume` all live there, and a snapshot id names *content*, not a location:
+   `{seq}.{epoch}.r{revision}:{pos}`. This was not a stylistic choice — three separate review rounds
+   found that any operation the bookkeeping cannot model (a partial `seq_cp`, a prefix `seq_rm`, a
+   context handle handed out "for telemetry") becomes a silent no-op that passes tests.
+3. **The sampler is ours.** llama.cpp's RNG lives inside its sampler chain and cannot be
+   snapshotted, so replay determinism is impossible if you let it sample. We take raw logits and run
+   an explicit NumPy softmax / top-k / top-p / min-p, with one PCG64 per branch whose state is stored
+   on every node. Telemetry is reported from the **native** distribution (`T=1`), so it describes the
+   model rather than the sampler — a greedy run must not claim `entropy = 0`.
+
+One `llama_context` is not thread-safe, so all engine work happens on a single dedicated actor
+thread. The HTTP/websocket layer only ever talks to it through queues, and a pause is honoured
+between tokens: **0 late tokens over 20 trials**, measured through a real socket.
+
+## What is actually proven
+
+Every claim above has a gate that has been shown to fail when the mechanism behind it is removed —
+that is the only reason to trust it. `make test` runs the default set in ~100 s on 4 CPU cores.
+
+| Gate | Claim | Evidence |
+|---|---|---|
+| 1 | rewind + replay is bit-exact | wipe the sequence, restore from a blob, 30/30 tokens identical, **0 of 151,936 floats differ**; deleting `seq_set_data` turns the gate red |
+| 2 | three forks are independent | pairwise **151,936/151,936** logits differ, parent bytes unchanged, **0.00 MiB** RSS growth over 20 fork cycles |
+| 3 | the control plane holds | socket tokens match an independent engine run; pause ≤ 1 late node; fork from a 1.36 % candidate; replay without gaps |
+| 4 | it works in a browser | Selenium on Firefox: pause mid-stream, inspect 10 candidates, force rank-9, branch appears — [screenshots above](docs/assets) |
+
+Full numbers, including the ones that contradicted an earlier version of this document, live in
+[`docs/superpowers/specs`](docs/superpowers/specs) alongside the design and the reviewer checklist.
+
+## Performance on a 4-core laptop, no GPU
+
+| operation | measured |
+|---|---|
+| forward pass (0.5B q8_0, 4 threads) | 41 ms/token |
+| sampler + telemetry per step | 9.7 ms |
+| KV rewind (resident blob) | **0.066 ms** median, 0.18 ms max |
+| resume (rewind + rebuild logits) | ~45 ms |
+| KV per token | 12,288 B (formula) / 12,309 B (measured) |
+| snapshot, 512 tokens, 0.5B | ~6 MiB |
+
+Seven-billion-parameter models cost 57 KB per token of KV; the manager budgets 512 MiB by default,
+evicts least-recently-used blobs to disk, and reports live/disk bytes in the API so the footprint is
+never a mystery.
+
+## Roadmap
+
+Good first issues are labelled. The honest gaps:
+
+- **GPU / Metal / ROCm offload.** The binding layer sets `n_gpu_layers` but nothing has been tested
+  beyond CPU.
+- **Concurrent sessions.** One session per process today, because one shared model and one actor
+  thread are the current memory story.
+- **Prompt-level branching.** Forking works on generated tokens; branching on a modified prompt needs
+  a re-prefill path.
+- **More model families in CI.** Gemma's sliding-window cache and MLA architectures need their own
+  gate, not just a formula.
+- **Recorded traces as fixtures.** The SQLite export is queryable; a trace corpus would make
+  regressions testable without a model.
+
+## Contributing
+
+The most useful thing you can send is a **failing gate**, not a feature. This project has a rule:
+if a capability cannot be modelled by the bookkeeping, it is deleted rather than guarded, and every
+reuse path needs a test that first destroys the state it claims to restore. Read
+[CONTRIBUTING.md](CONTRIBUTING.md) before your first PR.
+
+```bash
+make setup && make llama && make model
+make test        # ~100 s
+make test-all    # includes the slow 4096-token gate
+make ui-dev      # frontend on :5173, proxying /api to :8000
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE). llama.cpp is MIT; the pinned build and its digests are documented in
+[`docs/SUPPORT.md`](docs/SUPPORT.md).

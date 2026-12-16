@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/isaacbalintay/rewindllm/actions"><img alt="ci" src="https://img.shields.io/badge/tests-200%20passing-34d399?style=flat-square"></a>
+  <a href="https://github.com/balintayisaac/RewindLLM/actions/workflows/ci.yml"><img alt="ci" src="https://github.com/balintayisaac/RewindLLM/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="python" src="https://img.shields.io/badge/python-3.14-3776ab?style=flat-square">
   <img alt="backend" src="https://img.shields.io/badge/llama.cpp-b6500-8b5cf6?style=flat-square">
   <img alt="gpu" src="https://img.shields.io/badge/GPU-none%20required-0ea5e9?style=flat-square">

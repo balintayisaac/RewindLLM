@@ -9,6 +9,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # `uv venv --python 3.14` must be allowed to fetch an interpreter on a runner that
+  # does not ship one yet.
+  UV_PYTHON_DOWNLOADS: automatic
+
 jobs:
   engine:
     name: engine + gates (py3.14)
@@ -32,6 +37,12 @@ jobs:
             third_party/downloads
             .models
           key: llama-b6500-${{ runner.os }}-716803084e56-qwen25-05b-q8-ca59ca7f13d0
+
+      - name: environment
+        run: |
+          make --version | head -1
+          uv --version
+          uv python list --only-installed
 
       - name: install dependencies
         run: make setup

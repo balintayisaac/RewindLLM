@@ -3,10 +3,11 @@ UV ?= uv
 HOST ?= 127.0.0.1
 PORT ?= 8000
 
-.PHONY: help setup all llama model test test-all bench dev e2e gif ui-install ui-dev ui-build demo clean
+.PHONY: help doctor setup all llama model test test-all bench dev e2e gif ui-install ui-dev ui-build demo clean
 
 help:
 	@echo "make all        setup + pinned llama.cpp + gate model + UI build (first run)"
+	@echo "make doctor     print the environment facts this project depends on"
 	@echo "make setup      create .venv and install pinned dependencies"
 	@echo "make llama      fetch/verify the pinned llama.cpp b6500 bundle (~12 MB)"
 	@echo "make model      fetch the test GGUF (~644 MB, sha256-checked)"
@@ -24,9 +25,18 @@ help:
 
 all: setup llama model ui-build
 
+doctor:
+	@echo "python   $(shell $(PY) -V 2>&1 || echo 'missing — run make setup')"
+	@echo "uv       $(shell $(UV) --version 2>&1 || echo missing)"
+	@echo "node     $(shell node -v 2>&1 || echo 'missing (only needed for the UI)')"
+	@echo "libllama $(shell ls -l third_party/llama-b6500/lib/libllama.so 2>/dev/null | awk '{print $$5, $$9}' || echo 'missing — run make llama')"
+	@echo "model    $(shell ls -l .models/*.gguf 2>/dev/null | awk '{print $$5, $$9}' || echo 'missing — run make model')"
+	@echo "abi      $(shell $(PY) -c 'from engine import llama_bindings as b; print(len(b._ABI), "entries validated")' 2>&1 | tail -1)"
+	@echo "ram      $(shell awk '/MemAvailable/{printf "%.0f MiB available", $$2/1024}' /proc/meminfo)"
+
 setup:
 	$(UV) venv --python 3.14
-	$(UV) pip install -r requirements.txt
+	$(UV) pip install --python .venv/bin/python -r requirements.txt
 
 llama:
 	bash scripts/fetch_llama.sh
@@ -35,9 +45,11 @@ model:
 	bash scripts/fetch_model.sh
 
 test:
+	mkdir -p .tmp
 	TMPDIR=$(CURDIR)/.tmp $(PY) -m pytest
 
 test-all:
+	mkdir -p .tmp
 	TMPDIR=$(CURDIR)/.tmp $(PY) -m pytest -o addopts="--strict-markers"
 
 bench:

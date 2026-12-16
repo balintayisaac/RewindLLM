@@ -166,6 +166,11 @@ class SessionCore:
     | resume_to   | raises(Key)   | ok           | ok         | ok->running| raises |
     | close       | ok            | ok           | ok         | ok         | ok     |
 
+    ``resume_to`` restores into the node's **own** lease while this session still holds
+    it (a live lease at the epoch that wrote the blob), so travelling back after a fork
+    never needs a third sequence; only a released or stale-epoch lease is forked into a
+    freshly acquired one. ``fork`` always acquires: a fork's destination is new.
+
     "or done": reaching ``max_tokens`` at that call finishes the session
     (``done_reason="max_tokens"``) instead of leaving a steppable-looking ``running``.
 
@@ -365,7 +370,20 @@ class SessionCore:
         return self.rewind(node_id)
 
     def resume_to(self, node_id: str) -> NodeEvent:
-        """Time travel: put ``node_id``'s cells back and replay exactly one step."""
+        """Time travel: put ``node_id``'s cells back and replay exactly one step.
+
+        The destination lease is the **node's own**: when ``blob.seq_id`` is still a
+        live lease of this session at the epoch that wrote the blob, the cells are
+        restored in place and no lease is acquired — a rewind into cells this session
+        itself produced. Only a blob from a released lease (or an advanced epoch) is
+        forked into a freshly acquired lease. Without this, a fork with
+        ``n_seq_max=2`` fills the pool and the branch the user forked *from* becomes
+        unreachable; that was Gate 3's defect.
+
+        ``tracer.resume_at`` performs the restore or the fork (``fork_from_blob`` keeps
+        its freshness rule); this method only resolves which lease it targets, so a
+        fresh lease is never forked twice and ``fork`` itself always acquires.
+        """
         self._require_owner_thread()
         if self._state == "error":
             raise RuntimeError("resume_to() is not allowed in state 'error'")
@@ -375,19 +393,29 @@ class SessionCore:
         blob = self._kv.get(node.kv_blob_id)
         if blob is None:
             raise BlobGone(f"blob {node.kv_blob_id} is gone: cannot resume node {node_id}")
-        if blob.seq_id == self._seq:
-            self._kv.restore_by_id(self._seq, node.kv_blob_id)
-            result = self._tracer.resume_at(self._seq, node.kv_blob_id, node.token_id,
+        own_lease = blob.seq_id in self._pool.live() \
+            and self._pool.epoch(blob.seq_id) == blob.epoch
+        if own_lease:
+            seq = blob.seq_id                      # rewind inside the lease that wrote it
+            result = self._tracer.resume_at(seq, node.kv_blob_id, node.token_id,
                                             node.rng_state)
-        else:
-            fresh = self._pool.acquire()
+        else:                                      # released lease / older epoch: fork
+            seq = self._pool.acquire()
             try:
-                result = self._tracer.resume_at(fresh, node.kv_blob_id, node.token_id,
-                                                node.rng_state)
+                self._kv.fork_from_blob(seq, blob)  # cross-epoch path, freshness intact
+                # ``resume_at`` chooses restore-vs-fork by comparing *seq numbers*, and a
+                # re-acquired lease reuses its number; hand it an epoch-correct blob of
+                # the cells just forked in, so it restores instead of re-forking.
+                staged = self._kv.snapshot(seq)
+                try:
+                    result = self._tracer.resume_at(seq, staged.blob_id, node.token_id,
+                                                    node.rng_state)
+                finally:
+                    self._kv.drop(staged.blob_id)   # the staged copy is not a node
             except BaseException:
-                self._pool.release(fresh)
+                self._pool.release(seq)             # only a lease this call took is ours
                 raise
-            self._seq = fresh
+        self._seq = seq
         self._tree.set_active(node_id)
         child = self._tree.add_node(node_id, result,
                                     self._kv.snapshot(self._seq).blob_id)

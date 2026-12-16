@@ -321,24 +321,7 @@ async def _gate(live: LiveServer, tmp_path: Path) -> None:
                 assert len(chain) == 9, [n["node_id"] for n in chain]
                 original_by_pos = {n["pos"]: n["token_id"] for n in before["nodes"]}
 
-                # ---- 6a. the original history replays exactly --------------
-                # Order note: with n_seq_max=2 the pool holds the session lease plus at
-                # most one fork lease, so travelling back to a node on the *session*
-                # lease after a fork would need a third lease (the pool refuses it).
-                # The rewind check therefore runs first, on the session lease.
-                node4 = next(n for n in before["nodes"] if n["node_id"] == "n0004")
-                await ws.send(json.dumps({"op": "rewind", "node_id": node4["node_id"]}))
-                await fr.until(lambda f: f["type"] == "state" and f["state"] == "paused")
-                await ws.send(json.dumps({"op": "resume_to", "node_id": node4["node_id"]}))
-                replayed = (await fr.until(lambda f: f["type"] == "node"))["node"]
-                expected = original_by_pos[node4["pos"] + 1]
-                assert replayed["token_id"] == expected, (
-                    f"resume_to gave {replayed['token_id']}, original had {expected}")
-                print(f"GATE3 6a rewind {node4['node_id']} + resume_to -> "
-                      f"token={replayed['token_id']} == original {expected}")
-
                 # ---- 5. fork from a historical node over the socket --------
-                fork_base = (await http.get(f"/sessions/{fork_session}/tree")).json()
                 parent_id = "n0003"                     # mid-branch, not root, not tip
                 parent = (await http.get(
                     f"/sessions/{fork_session}/nodes/{parent_id}")).json()
@@ -384,6 +367,22 @@ async def _gate(live: LiveServer, tmp_path: Path) -> None:
                 print(f"GATE3 6b fork branch tokens at pos "
                       f"{[n['pos'] for n in branch]}: {branch_tokens} vs original {original}")
 
+                # ---- 6c. back to the branch we forked from (no third lease) --
+                node4 = next(n for n in before["nodes"] if n["node_id"] == "n0004")
+                await ws.send(json.dumps({"op": "resume_to", "node_id": node4["node_id"]}))
+                replayed = (await fr.until(lambda f: f["type"] == "node"))["node"]
+                first = original_by_pos[node4["pos"] + 1]
+                assert replayed["token_id"] == first, (
+                    f"resume_to gave {replayed['token_id']}, original had {first}")
+                await ws.send(json.dumps({"op": "step"}))
+                stepped = (await fr.until(lambda f: f["type"] == "node"))["node"]
+                second = original_by_pos[node4["pos"] + 2]
+                assert stepped["token_id"] == second, (
+                    f"step after resume_to gave {stepped['token_id']}, original had {second}")
+                print(f"GATE3 6c resume_to {node4['node_id']} + step after the fork -> "
+                      f"[{replayed['token_id']}, {stepped['token_id']}] == original "
+                      f"[{first}, {second}]")
+
                 # ... and the original history is untouched by the fork branch
                 final = (await http.get(f"/sessions/{fork_session}/tree")).json()
                 originals = {n["node_id"]: json.dumps(n, sort_keys=True)
@@ -396,7 +395,7 @@ async def _gate(live: LiveServer, tmp_path: Path) -> None:
                 assert len(still_one_chain) == 9
                 assert not [f for f in fr.seen if f["type"] == "error"], _brief(
                     [f for f in fr.seen if f["type"] == "error"])
-                print(f"GATE3 6c all {len(originals)} original nodes byte-identical after "
+                print(f"GATE3 6d all {len(originals)} original nodes byte-identical after "
                       f"the fork branch")
         finally:
             assert (await http.delete(f"/sessions/{fork_session}")).status_code == 204

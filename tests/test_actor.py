@@ -69,9 +69,9 @@ def _reclaim() -> None:
 
 
 def _core(model_path: Path, tmp_path: Path, max_tokens: int | None = None,
-          n_ctx: int = 512) -> SessionCore:
+          n_ctx: int = 512, n_seq_max: int = 4) -> SessionCore:
     assert _SHARED_MODEL is not None, "shared_model fixture did not run"
-    cfg = SessionConfig(model_path=model_path, n_ctx=n_ctx, n_seq_max=4,
+    cfg = SessionConfig(model_path=model_path, n_ctx=n_ctx, n_seq_max=n_seq_max,
                         budget_bytes=64 * 2**20, spill_dir=tmp_path / "spill",
                         max_tokens=max_tokens)
     return SessionCore(cfg, PROMPT_IDS, SamplerConfig(temperature=0.0),
@@ -833,3 +833,104 @@ def test_stop_is_bounded_and_lossless_50_times(model_path: Path,
             await one_trial(loop_ident)
 
     _run(scenario)
+
+
+# -- resume_to must reuse the node's own lease (Gate 3's defect) -------------
+def _branch_core(model_path: Path, tmp_path: Path):
+    """n_seq_max=2: one session lease, one fork lease. Root..n0005 on lease 0."""
+    core = _core(model_path, tmp_path, max_tokens=None, n_seq_max=2)
+    core.bind_thread()
+    core.begin()
+    for _ in range(4):                   # n0002..n0005
+        core.step()
+    assert core._pool.live() == [0], core._pool.live()
+    return core
+
+
+def _count_acquires(core: SessionCore) -> list[int]:
+    """Wrap the pool so a test can prove no third lease was ever taken."""
+    acquired: list[int] = []
+    real = core._pool.acquire
+
+    def counting() -> int:
+        acquired.append(real())
+        return acquired[-1]
+
+    core._pool.acquire = counting         # type: ignore[method-assign]
+    return acquired
+
+
+def test_resume_to_reuses_the_nodes_own_lease(model_path: Path, tmp_path: Path) -> None:
+    """After a fork, going back to the original branch must not need a third lease."""
+    core = _branch_core(model_path, tmp_path)
+    try:
+        parent = core._tree.get("n0003")
+        chosen = min(parent.candidates, key=lambda c: (c.prob, c.token_id))
+        assert chosen.token_id != parent.token_id
+        core.fork("n0003", chosen.token_id)
+        assert core._pool.live() == [0, 1], core._pool.live()   # the fork took lease 1
+        fork_cells = core._ctx.seq_get_data(1)
+        original_next = core._tree.get("n0005").token_id
+
+        acquired = _count_acquires(core)
+        resumed = core.resume_to("n0004").node        # lease 0's own lineage
+        assert acquired == [], "resume_to acquired a lease instead of restoring in place"
+        assert core._pool.live() == [0, 1], core._pool.live()
+        assert resumed["token_id"] == original_next, (resumed["token_id"], original_next)
+        assert core._ctx.seq_get_data(1) == fork_cells, "the fork's cells changed"
+        assert core.active_node_id == resumed["node_id"]
+    finally:
+        core.close()
+
+
+def test_resume_to_back_and_forth(model_path: Path, tmp_path: Path) -> None:
+    """The UI gesture: parent -> fork -> parent -> fork, each with its own tokens."""
+    core = _branch_core(model_path, tmp_path)
+    try:
+        parent = core._tree.get("n0003")
+        chosen = min(parent.candidates, key=lambda c: (c.prob, c.token_id))
+        fork_node = core.fork("n0003", chosen.token_id).node
+        original_next = core._tree.get("n0005").token_id
+
+        acquired = _count_acquires(core)
+        first_parent = core.resume_to("n0004").node
+        parent_cells = core._ctx.seq_get_data(0)
+        first_fork = core.resume_to(fork_node["node_id"]).node
+        fork_cells = core._ctx.seq_get_data(1)
+        assert first_parent["token_id"] == original_next
+        assert first_fork["token_id"] != original_next, "the fork did not diverge"
+
+        second_parent = core.resume_to("n0004").node
+        assert second_parent["token_id"] == first_parent["token_id"]
+        assert core._ctx.seq_get_data(0) == parent_cells, "the original branch drifted"
+        second_fork = core.resume_to(fork_node["node_id"]).node
+        assert second_fork["token_id"] == first_fork["token_id"]
+        assert core._ctx.seq_get_data(1) == fork_cells, "the fork branch drifted"
+
+        assert acquired == [], "back-and-forth acquired a lease"
+        assert core._pool.live() == [0, 1], core._pool.live()
+    finally:
+        core.close()
+
+
+def test_resume_to_a_released_lease_forks_into_a_fresh_one(model_path: Path,
+                                                           tmp_path: Path) -> None:
+    """A blob whose lease is gone is installed by fork_from_blob, not restore."""
+    core = _branch_core(model_path, tmp_path)
+    try:
+        chosen = min(core._tree.get("n0003").candidates,
+                     key=lambda c: (c.prob, c.token_id))
+        fork_node = core.fork("n0003", chosen.token_id).node
+        resumed = core.resume_to(fork_node["node_id"]).node      # in place on lease 1
+        assert core._pool.live() == [0, 1], core._pool.live()
+        expected = core.resume_to(resumed["node_id"]).node["token_id"]   # in place again
+
+        core._pool.release(1)              # the lease that produced those cells goes away
+        assert core._pool.live() == [0], core._pool.live()
+        acquired = _count_acquires(core)
+        again = core.resume_to(resumed["node_id"]).node
+        assert acquired == [1], f"the released lease was not forked into a fresh one: {acquired}"
+        assert core._pool.live() == [0, 1], core._pool.live()
+        assert again["token_id"] == expected, (again["token_id"], expected)
+    finally:
+        core.close()

@@ -70,7 +70,23 @@ jobs:
         run: make model
 
       - name: unit + gate tests
-        run: make test
+        run: |
+          mkdir -p .tmp
+          set -o pipefail
+          make test 2>&1 | tee .tmp/pytest.log
+
+      # Job logs need auth to read; annotations do not. If the suite fails, re-emit the
+      # tail of its output as annotations so the failure is diagnosable without a token.
+      - name: surface test failure
+        if: failure()
+        run: |
+          if [ -f .tmp/pytest.log ]; then
+            tail -n 12 .tmp/pytest.log | while IFS= read -r line; do
+              echo "::error title=pytest::$line"
+            done
+          else
+            echo "::error::no pytest log was written"
+          fi
 
       - name: slow gates
         run: make test-all

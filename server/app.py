@@ -40,6 +40,7 @@ from typing import Any, Callable, Literal
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 
 from engine.actor import (
@@ -463,7 +464,7 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
         except EngineRequestError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"path": event.path, "format": event.format,
-                "bytes": os.path.getsize(event.path)}
+                "bytes": os.path.getsize(event.path), "rows": event.rows}
 
     @app.get("/healthz")
     async def healthz() -> dict:
@@ -556,6 +557,13 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
                                        "message": str(exc), "seq": session.last_seq})
             return
         session.actor.submit(command)
+
+    # Serve the built UI on the same origin, last so /sessions and /healthz win.
+    # `ui/dist` is a build artifact; a checkout without `make ui-build` simply has
+    # no UI, which must not stop the engine from starting.
+    dist = Path(__file__).resolve().parent.parent / "ui" / "dist"
+    if dist.is_dir():
+        app.mount("/", StaticFiles(directory=dist, html=True), name="ui")
 
     return app
 

@@ -35,7 +35,10 @@ doctor:
 	@echo "ram      $(shell awk '/MemAvailable/{printf "%.0f MiB available", $$2/1024}' /proc/meminfo)"
 
 setup:
-	$(UV) venv --python 3.14
+	@# --allow-existing so re-running `make setup` is idempotent: plain `uv venv`
+	@# exits non-zero when .venv is already there, which made the documented
+	@# first-run target fail on every subsequent run.
+	$(UV) venv --allow-existing --python 3.14
 	$(UV) pip install --python .venv/bin/python -r requirements.txt
 
 llama:

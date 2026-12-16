@@ -399,7 +399,11 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
                 # lie that also disables the UI's Play button, since the client reads state
                 # to decide whether a stream is in flight.
                 await _request(session, Command("begin"), _is(NodeEvent))
-                await _request(session, Command("pause"), _is(StateEvent))
+                # Match the paused state, not just "a StateEvent": begin() also emits
+                # StateEvent("running"), and matching that returned before the pause was
+                # applied (the response then reported a state the session was leaving).
+                await _request(session, Command("pause"),
+                               lambda e: isinstance(e, StateEvent) and e.state == "paused")
             except BaseException:
                 await asyncio.to_thread(actor.stop, REQUEST_TIMEOUT)
                 raise
@@ -580,7 +584,9 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
 
 def main() -> None:                           # pragma: no cover - manual entry point
     logging.basicConfig(level=logging.INFO)
-    uvicorn.run(create_app(), host="127.0.0.1", port=8000)
+    host = os.environ.get("REWINDLLM_HOST", "127.0.0.1")
+    port = int(os.environ.get("REWINDLLM_PORT", "8000"))
+    uvicorn.run(create_app(), host=host, port=port)
 
 
 if __name__ == "__main__":                    # pragma: no cover

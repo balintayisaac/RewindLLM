@@ -139,17 +139,19 @@ def test_create_lists_tree_and_node_then_delete(client: TestClient):
     with _deadline():
         created = _create(client)
         session_id = created["session_id"]
-        assert created["state"] == "running"
+        # A new session is prefilled and parked: nothing generates until a client
+        # sends start, so claiming "running" would be a lie the UI acts on.
+        assert created["state"] == "paused"
         assert created["n_ctx"] == N_CTX and created["n_seq_max"] == N_SEQ_MAX
         assert created["capacity_per_branch"] == CAPACITY
         assert created["model_desc"], "the model description must be reported"
 
         listed = client.get("/sessions").json()["sessions"]
         assert [entry["session_id"] for entry in listed] == [session_id]
-        assert listed[0]["nodes"] == 1 and listed[0]["state"] == "running"
+        assert listed[0]["nodes"] == 1 and listed[0]["state"] == "paused"
 
         detail = client.get(f"/sessions/{session_id}").json()
-        assert detail["state"] == "running" and detail["nodes"] == 1
+        assert detail["state"] == "paused" and detail["nodes"] == 1
         assert detail["active_node_id"] == "n0001"
         assert detail["stats"]["buffered_events"] >= 2
         assert "telemetry" in detail

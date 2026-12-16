@@ -495,7 +495,7 @@ def test_transition_table(model_path: Path, tmp_path: Path) -> None:
     try:
         assert core.state == "new"
         assert core.pause().state == "new"       # no-op in `new`
-        with pytest.raises(RuntimeError, match="state 'running'"):
+        with pytest.raises(RuntimeError, match="state 'running' or 'paused'"):
             core.step()
         with pytest.raises(RuntimeError, match="not allowed"):
             core.fork("nope", 1)
@@ -516,15 +516,18 @@ def test_transition_table(model_path: Path, tmp_path: Path) -> None:
         assert child["parent_id"] == root["node_id"]
         core.step()                              # max_tokens=3 reached
         assert core.state == "done" and core.done_reason == "max_tokens"
-        with pytest.raises(RuntimeError, match="state 'running'"):
+        with pytest.raises(RuntimeError, match="state 'running' or 'paused'"):
             core.step()
         assert core.pause().state == "done"      # no-op in `done`
 
         forked = core.fork(root["node_id"], root["candidates"][1]["token_id"])
         assert forked.node["parent_id"] == root["node_id"]     # fork is legal after done
         assert core.rewind(root["node_id"]).state == "paused"  # rewind too
-        with pytest.raises(RuntimeError, match="state 'running'"):
-            core.step()                             # step only in running
+        # Step is legal while paused: "step one token" is the UI gesture and must not
+        # require a resume (which would let the stream run). It stays paused.
+        stepped = core.step()
+        assert stepped.node["parent_id"] == root["node_id"]
+        assert core.state in ("paused", "done"), core.state
         resumed = core.resume_to(root["node_id"])
         assert core.state in ("running", "done"), core.state
         assert resumed.node["parent_id"] == root["node_id"]
@@ -543,16 +546,23 @@ def test_transition_table(model_path: Path, tmp_path: Path) -> None:
 
 def test_resume_to_at_max_tokens_is_done_not_running(model_path: Path,
                                                     tmp_path: Path) -> None:
-    """A legal resume_to at max_tokens must land in done, not a false 'running'."""
+    """The budget is per branch: spent at a tip, restored by a rewind to an ancestor."""
     core = _core(model_path, tmp_path, max_tokens=3)
     core.bind_thread()
     try:
         root = core.begin().node
         core.step()
-        core.step()                              # generated 3: done
+        tip = core.step().node                 # step_index 2: three tokens on this branch
         assert core.state == "done"
+        assert core.can_step() is False
+
         core.rewind(root["node_id"])
-        core.resume_to(root["node_id"])          # legal after done; no more budget
+        core.resume_to(root["node_id"])        # rewinding restores the branch's budget
+        assert core.state == "running", core.state
+        assert core.can_step() is True
+
+        core.rewind(tip["node_id"])
+        core.resume_to(tip["node_id"])         # a spent tip stays spent
         assert core.state == "done", core.state
         assert core.can_step() is False
     finally:
@@ -589,21 +599,19 @@ def test_resume_to_at_max_tokens_is_done_not_running(model_path: Path,
 
 
 def test_state_error_is_not_fatal(model_path: Path, tmp_path: Path) -> None:
-    """Stepping a paused session is a caller error, not a fatal decode failure."""
+    """Stepping before begin is a caller error, not a fatal decode failure."""
     async def scenario() -> None:
         core = _core(model_path, tmp_path, max_tokens=5)
         actor = EngineActor(core, asyncio.get_running_loop())
         actor.start()
         try:
+            actor.submit(Command("step"))     # state 'new': a caller error, not a decode one
+            error = (await _until(actor, lambda e: isinstance(e, ErrorEvent)))[-1]
+            assert "got 'new'" in error.message, error.message
+            assert core.state == "new", "a caller error changed the session state"
+
             actor.submit(Command("begin"))
             await _until(actor, lambda e: isinstance(e, NodeEvent))
-            actor.submit(Command("pause"))
-            await _until(actor, lambda e: isinstance(e, StateEvent) and e.state == "paused")
-            actor.submit(Command("step"))
-            error = (await _until(actor, lambda e: isinstance(e, ErrorEvent)))[-1]
-            assert "'paused'" in error.message, error.message
-            assert core.state == "paused", "a caller error changed the session state"
-
             actor.submit(Command("start"))       # still usable
             events = await _until(actor, lambda e: isinstance(e, DoneEvent))
             assert events[-1].reason == "max_tokens"

@@ -157,7 +157,7 @@ class SessionCore:
     | method      | new           | running      | paused     | done       | error  |
     |-------------|---------------|--------------|------------|------------|--------|
     | begin       | ok->running   | raises       | raises     | raises     | raises |
-    | step        | raises        | ok (or done) | raises     | raises     | raises |
+    | step        | raises        | ok (or done) | ok (or done)| raises     | raises |
     | pause       | no-op         | ok->paused   | no-op      | no-op      | no-op  |
     | resume      | raises        | raises       | ok->running| raises     | raises |
     | fork        | raises        | ok (or done) | ok         | ok         | raises |
@@ -185,7 +185,7 @@ class SessionCore:
     |-------------|-------|--------------|-------------|-----------------|------------|
     | begin       | ok    | error        | error       | error           | error      |
     | start       | error | runs         | resume,runs | state (+Done 1x)| error+state|
-    | step        | error | one node     | error       | error           | error      |
+    | step        | error | one node     | one node    | error           | error      |
     | pause       | no-op | ok           | no-op       | no-op           | no-op      |
     | fork        | error | ok           | ok          | ok              | error      |
     | rewind/swap | error | ok           | ok          | ok              | error      |
@@ -204,7 +204,6 @@ class SessionCore:
         self._state: State = "new"
         self._max_tokens = cfg.max_tokens
         self._done_reason: str | None = None
-        self._generated = 0
         self._seq: int | None = None
         self._owns_model = model is None
         self._model = Model(Path(cfg.model_path)) if model is None else model
@@ -274,7 +273,6 @@ class SessionCore:
         node = self._tree.add_node(None, result, blob.blob_id)
         self._tree.set_active(node.node_id)
         self._seq = seq
-        self._generated = 1
         self._state = "running"
         self._note_eog(node)
         if self._state == "running" and not self.can_step():
@@ -282,15 +280,29 @@ class SessionCore:
         return NodeEvent(self._node_wire(node))
 
     def can_step(self) -> bool:
+        """Is one more token allowed on the **active branch**?
+
+        Derived from ``active.step_index`` rather than a counter: a counter is global to
+        the session, so after a rewind or a fork the budget would still look spent and a
+        legal time-travel gesture would be refused (or, worse, overspent on a branch).
+        """
         self._require_owner_thread()
-        if self._state != "running":
+        if self._state not in ("running", "paused"):
             return False
-        return self._max_tokens is None or self._generated < self._max_tokens
+        active = self._tree.active()
+        if active is None:
+            return False
+        if self._max_tokens is None:
+            return True
+        return active.step_index + 1 < self._max_tokens
 
     def step(self) -> NodeEvent:
         self._require_owner_thread()
-        if self._state != "running":
-            raise RuntimeError(f"step() requires state 'running', got {self._state!r}")
+        # Stepping is the one thing a paused session may do: "step one token" is the
+        # gesture the UI's Step button performs, and it must not require a resume first
+        # (which would let the stream run). The run stays paused afterwards.
+        if self._state not in ("running", "paused"):
+            raise RuntimeError(f"step() requires state 'running' or 'paused', got {self._state!r}")
         if not self.can_step():
             raise RuntimeError("step() called after max_tokens or end of generation")
         active = self._tree.active()
@@ -300,10 +312,8 @@ class SessionCore:
         node = self._tree.add_node(active.node_id, result,
                                    self._kv.snapshot(self._seq).blob_id)
         self._tree.set_active(node.node_id)
-        self._generated += 1
         self._note_eog(node)
-        if self._state == "running" and self._max_tokens is not None \
-                and self._generated >= self._max_tokens:
+        if self._state in ("running", "paused") and not self.can_step():
             self._state, self._done_reason = "done", "max_tokens"
         return NodeEvent(self._node_wire(node))
 
@@ -351,7 +361,6 @@ class SessionCore:
             self._pool.release(fresh)
             raise
         self._seq = fresh
-        self._generated += 1
         self._note_eog(child)
         if self._state == "running" and not self.can_step():
             self.finish("max_tokens")
@@ -420,7 +429,6 @@ class SessionCore:
         child = self._tree.add_node(node_id, result,
                                     self._kv.snapshot(self._seq).blob_id)
         self._tree.set_active(child.node_id)
-        self._generated += 1
         self._state = "running"
         self._note_eog(child)
         if self._state == "running" and not self.can_step():

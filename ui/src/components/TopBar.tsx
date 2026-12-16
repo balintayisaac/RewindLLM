@@ -13,8 +13,6 @@ export function TopBar() {
   const session = useStore((s) => s.session);
   const runState = useStore((s) => s.runState);
   const telemetry = useStore((s) => s.telemetry);
-  const exportInfo = useStore((s) => s.exportInfo);
-  const error = useStore((s) => s.error);
   const detach = useStore((s) => s.detach);
 
   return (
@@ -26,23 +24,28 @@ export function TopBar() {
           <span className={`rounded px-2 py-0.5 text-[11px] font-semibold ${STATE_TONE[runState] ?? "bg-stone-700"}`}>
             {runState}
           </span>
-          <span className="text-xs text-stone-400">{session.model_desc}</span>
+          <span className="max-w-64 truncate text-xs text-stone-400" title={session.model_desc}>
+            {session.model_desc}
+          </span>
           <span className="text-[11px] text-stone-500">
             capacity {session.capacity_per_branch} tok/branch · KV {session.n_ctx} cells over {session.n_seq_max} seqs
           </span>
           {telemetry && (
             <span className="text-[11px] text-stone-500">
-              KV live {fmtBytes(telemetry.kv_live_bytes)} · disk {fmtBytes(telemetry.kv_disk_bytes)} · {telemetry.snapshot_count} snapshots · RSS{" "}
-              {fmtBytes(telemetry.rss_bytes)}
+              KV live {fmtBytes(telemetry.kv_live_bytes)} · disk {fmtBytes(telemetry.kv_disk_bytes)} ·{" "}
+              {telemetry.snapshot_count} snapshots · RSS {fmtBytes(telemetry.rss_bytes)}
             </span>
           )}
-          <button onClick={detach} className="ml-auto rounded bg-stone-800 px-2 py-1 text-[11px] text-stone-300 hover:bg-stone-700">
+          <button
+            type="button"
+            onClick={() => void detach()}
+            title="Delete this session on the server and go back to the prompt form"
+            className="ml-auto rounded bg-stone-800 px-2 py-1 text-[11px] text-stone-300 hover:bg-stone-700"
+          >
             New session
           </button>
         </>
       )}
-      {exportInfo && <span className="text-[11px] text-emerald-400">{exportInfo}</span>}
-      {error && <span className="text-[11px] text-red-400">{error}</span>}
     </header>
   );
 }

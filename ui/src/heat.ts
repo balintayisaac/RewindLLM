@@ -8,7 +8,7 @@ const STOPS: [number, [number, number, number]][] = [
   [1, [248, 113, 113]],
 ];
 
-export const ENTROPY_SCALE_BITS = 4;
+const ENTROPY_SCALE_BITS = 4;
 
 function mix(a: [number, number, number], b: [number, number, number], t: number): string {
   const c = a.map((v, i) => Math.round(v + (b[i] - v) * t));
@@ -26,6 +26,24 @@ export function heat(entropy: number): { bg: string; fg: string } {
   return { bg: mix(STOPS[1][1], STOPS[2][1], 1), fg: "#1c1917" };
 }
 
+/** Fixed-point number, or an em dash when the wire value is missing/NaN. */
+export function fmtNum(n: number, digits = 2): string {
+  return Number.isFinite(n) ? n.toFixed(digits) : "—";
+}
+
+/** A probability as a percentage. Values below 0.05% keep a visible non-zero. */
+export function fmtProb(p: number): string {
+  if (!Number.isFinite(p)) return "—";
+  const pct = p * 100;
+  if (pct > 0 && pct < 0.05) return "<0.1%";
+  return `${pct.toFixed(1)}%`;
+}
+
+/** Entropy in bits, near enough to read but never rounded to a bare "0". */
+export function fmtBits(n: number): string {
+  return `${fmtNum(n)} bits`;
+}
+
 export function fmtBytes(n: number | null | undefined): string {
   if (n === null || n === undefined) return "—";
   const units = ["B", "KiB", "MiB", "GiB"];
@@ -38,7 +56,7 @@ export function fmtBytes(n: number | null | undefined): string {
   return `${v.toFixed(v < 10 && i > 0 ? 1 : 0)} ${units[i]}`;
 }
 
-/** Token text for display: newlines and tabs become visible glyphs, spaces are kept. */
+/** Token text for display: control characters become visible glyphs, spaces are kept. */
 export function visible(text: string): string {
-  return text.replace(/\n/g, "⏎").replace(/\t/g, "⇥");
+  return text.replace(/\r/g, "⏎").replace(/\n/g, "⏎").replace(/\t/g, "⇥");
 }

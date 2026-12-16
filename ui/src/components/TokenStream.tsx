@@ -1,11 +1,11 @@
 import { useMemo } from "react";
-import { heat, visible } from "../heat";
+import { fmtBits, fmtProb, heat, visible } from "../heat";
 import { useStore } from "../store";
 import type { NodeWire } from "../types";
 
 /** The active branch, root to cursor. Fork points are visible as nodes whose
  *  parent has more than one child; they are drawn in the graph, not guessed
- *  here. Clicking a pill selects it for the inspector. */
+ *  here. Clicking (or Enter/Space on) a pill selects it for the inspector. */
 export function TokenStream() {
   const byId = useStore((s) => s.byId);
   const activeId = useStore((s) => s.activeId);
@@ -33,25 +33,30 @@ export function TokenStream() {
   }
 
   return (
-    <div className="flex flex-wrap gap-1 p-4 font-mono text-sm leading-6">
+    <div role="list" aria-label="active branch tokens" className="flex flex-wrap gap-1 p-4 font-mono text-sm leading-6">
       {path.map((n) => {
         const { bg, fg } = heat(n.entropy);
         const selected = n.node_id === selectedId;
+        const text = visible(n.token_text) || `#${n.token_id}`;
         return (
-          <button
-            key={n.node_id}
-            data-testid="token"
-            onClick={() => select(n.node_id)}
-            style={{ backgroundColor: bg, color: fg }}
-            title={`step ${n.step_index} · pos ${n.pos} · p=${n.prob.toFixed(4)} · H=${n.entropy.toFixed(3)} bits`}
-            className={[
-              "rounded px-1.5 py-0.5 transition hover:brightness-110",
-              selected ? "ring-2 ring-white ring-offset-1 ring-offset-stone-950" : "",
-              n.forced_token_id !== null ? "outline outline-2 outline-dashed outline-sky-300" : "",
-            ].join(" ")}
-          >
-            {visible(n.token_text) || `#${n.token_id}`}
-          </button>
+          <div role="listitem" key={n.node_id} className="max-w-full">
+            <button
+              type="button"
+              data-testid="token"
+              aria-pressed={selected}
+              aria-label={`token ${text}, step ${n.step_index}, ${fmtProb(n.prob)}, entropy ${fmtBits(n.entropy)}`}
+              onClick={() => select(n.node_id)}
+              style={{ backgroundColor: bg, color: fg }}
+              title={`${text} · step ${n.step_index} · pos ${n.pos} · p=${fmtProb(n.prob)} · H=${fmtBits(n.entropy)}`}
+              className={[
+                "block max-w-44 truncate rounded px-1.5 py-0.5 transition hover:brightness-110",
+                selected ? "ring-2 ring-white ring-offset-1 ring-offset-stone-950" : "",
+                n.forced_token_id !== null ? "outline-2 outline-dashed outline-sky-300" : "",
+              ].join(" ")}
+            >
+              {text}
+            </button>
+          </div>
         );
       })}
     </div>

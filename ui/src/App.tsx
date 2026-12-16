@@ -2,6 +2,7 @@ import { BranchGraph } from "./components/BranchGraph";
 import { Controls } from "./components/Controls";
 import { Inspector } from "./components/Inspector";
 import { NewSession } from "./components/NewSession";
+import { Notices } from "./components/Notices";
 import { TokenStream } from "./components/TokenStream";
 import { TopBar } from "./components/TopBar";
 import { useStore } from "./store";
@@ -11,6 +12,7 @@ export default function App() {
   return (
     <div className="flex h-full flex-col bg-stone-950 text-stone-100">
       <TopBar />
+      <Notices />
       {!session ? (
         <NewSession />
       ) : (
@@ -24,7 +26,7 @@ export default function App() {
             </div>
             <Controls />
           </section>
-          <aside className="min-h-0 overflow-hidden border-l border-stone-800 bg-stone-900/40">
+          <aside aria-label="token inspector" className="min-h-0 overflow-hidden border-l border-stone-800 bg-stone-900/40">
             <Inspector />
           </aside>
         </main>

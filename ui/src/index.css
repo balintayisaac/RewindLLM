@@ -16,6 +16,16 @@ body {
   color-scheme: dark;
 }
 
+/* Keyboard focus must always be visible; the pointer path stays quiet. Longhands
+   on purpose (a `outline` shorthand is not expanded by every engine), and left
+   unlayered so an `outline-none` utility cannot swallow the ring. */
+:focus-visible {
+  outline-style: solid;
+  outline-width: 2px;
+  outline-color: #7dd3fc;
+  outline-offset: 2px;
+}
+
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;

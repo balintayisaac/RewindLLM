@@ -353,8 +353,11 @@ def test_lz4_framing_not_compression(ctx: Context, tmp_path: Path) -> None:
         on_disk = len(disk_path.read_bytes())
         ratio = blob.raw_bytes / on_disk
         print(f"\nLZ4 frame on disk: {blob.raw_bytes:,} B raw -> {on_disk:,} B = {ratio:.4f}x")
-        # Framing/integrity only: LZ4 on fp16 KV is not a memory lever.
-        assert 1.0 < ratio < 1.15
+        # Framing/integrity only: LZ4 on fp16 KV is not a memory lever. The bound is
+        # two-sided because the frame can come out a couple of bytes *larger* than the
+        # payload (a GitHub runner measured 394,220 B -> 394,222 B), and asserting
+        # ratio > 1.0 would then fail on the very point the test exists to make.
+        assert 0.99 < ratio < 1.15
     finally:
         manager.close()
 

@@ -276,7 +276,7 @@ overhead exceeds the 14 B saved; levels 1/3/9 and `lz4.block` were all probed, b
 Plan the budget at **raw** size — compression is not a lever here and claiming otherwise would be
 exactly the kind of invented number §7 forbids. An earlier revision of this section claimed 1.025×;
 that figure came from a degenerate probe whose 32 "tokens" were the same id repeated 31 times, which
-made adjacent KV rows near-identical. On varied text the ratio is 1.0000. LRU eviction spills to
+made adjacent KV rows near-identical. On varied text the ratio is 1.0000 — and on a GitHub runner the frame came out **two bytes larger** than the payload (394,220 B → 394,222 B, ratio 0.99999), which is why the test bounds the ratio on both sides: the claim is "not a lever", not "always a small win". LRU eviction spills to
 `.rewind/snapshots/*.lz4`; total disk use is capped and reported in `/healthz`.
 
 **7.7 A state reference must name content, not a location.** Three consecutive review rounds of the

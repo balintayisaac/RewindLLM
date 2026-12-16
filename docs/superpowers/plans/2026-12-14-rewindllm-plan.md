@@ -624,3 +624,26 @@ async def _scenario(server):
 **Type consistency:** `StepResult.pos` is absolute KV position everywhere; `TokenNode.pos` mirrors it; `fork_branch(node_id, token_id, cfg)` in the tree layer vs `SessionCore.fork(node_id, token_id, seq_id)` in the orchestration layer — the tree does not own seqs. `kv.resume(seq, blob, last_token, last_pos)` is the only path that rebuilds logits.
 
 **Addenda after approval (user-requested):** memory ceiling and eviction are derived from `kv_bytes_per_token` rather than configured per model (Task 3: `snapshot_every_default`, `ceiling_bytes`, `pin`/`unpin`); the 3B–4B pressure gate is Task 18, and its permitted outcomes are `PASS` or `BLOCKED-RESOURCE` — never a skip. Reviewer gates for subagent execution live in `2026-12-14-rewindllm-reviewer-checklist.md`.
+
+---
+
+## Phase 5 — adoption surface (post-gate work, in build order)
+
+The four gates close the debugger. These tasks make it adoptable; each ships
+its own tests and its own CHANGELOG entry under `[Unreleased]`.
+
+| # | Task | Deliverable |
+|---|------|-------------|
+| 1 | Trace diff (`engine/diff.py`) | `diff_paths` / `diff_files` / `divergence_summary`: first divergence, per-step token and logit deltas, sampler and RNG changes |
+| 2 | Library API (`rewindllm/__init__.py`) | `Session` context manager over `SessionCore` on the caller's thread (no actor): `step`, `run`, `fork`, `rewind`, `node`, `path`, `export`, `close`; `trace()` convenience returning a `Trace` |
+| 3 | `rewindllm` CLI + `assert-trace` | `run`, `diff`, `fork`, `assert` subcommands; `assert` replays a saved trace from its prompt and recorded sampler config and exits non-zero naming the first changed token — the CI hook |
+| 4 | Counterfactual sweep (`rewindllm/sweep.py`) | `sweep(session, node_id, k=10, depth=4)`: fork every candidate, continue `depth` steps, rank by mean logprob and entropy; returns a frozen result table |
+| 5 | Sampler A/B | `compare_samplers(session, node_id, configs, depth)`: same KV, different sampler configs, one table |
+| 6 | UI trace replay | `POST /sessions/{id}/import` + a "load a `.rewind` someone sent you" panel; tree and inspector work with no model loaded |
+| 7 | KV accounting panel | telemetry already carries `rss_bytes`/`kv_live_bytes`/`kv_disk_bytes`/`snapshot_count`; add bytes-per-token, snapshot cost and restore-vs-recompute to the UI |
+| 8 | MCP server (`mcp_server/server.py`) | expose `trace`, `fork`, `diff`, `assert` as tools so an agent can debug its own generations |
+
+Rules that stay in force for every Phase 5 task: no public API hands out a live
+`Model`/`Context`/`KVManager`/`Tracer`/`SessionCore`; nothing mutable inside a
+frozen result; every new claim gets a number from a run on this machine; and a
+gate that cannot fail is not shipped.

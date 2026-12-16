@@ -33,6 +33,7 @@ export function NewSession() {
         <label className="flex flex-col gap-1 text-xs uppercase tracking-wide text-stone-400">
           max tokens
           <input
+            data-testid="max-tokens"
             type="number"
             min={1}
             max={200}

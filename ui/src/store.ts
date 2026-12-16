@@ -147,6 +147,13 @@ export const useStore = create<State>()((set, get) => ({
         next.byId = { ...get().byId, [node.node_id]: node };
         if (!get().byId[node.node_id]) next.order = [...get().order, node.node_id];
         if (get().selectedId === null) next.selectedId = node.node_id;
+        // A node that extends the active path moves the cursor with it, so the token
+        // stream grows token by token. Without this the stream only redraws when a
+        // state/tree event arrives — i.e. the user sees nothing until generation ends.
+        // A node on another branch (parent !== active) must not steal the cursor.
+        if (get().activeId === null || node.parent_id === get().activeId) {
+          next.activeId = node.node_id;
+        }
         break;
       }
       case "state": {

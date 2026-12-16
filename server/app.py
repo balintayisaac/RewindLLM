@@ -51,6 +51,7 @@ from engine.actor import (
     NodeEvent,
     SessionConfig,
     SessionCore,
+    StateEvent,
     TelemetryEvent,
     TreeEvent,
 )
@@ -393,9 +394,12 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
                               buffer=deque(maxlen=settings.buffer_maxlen))
             session.pump = asyncio.create_task(_pump(session))
             try:
-                # Prefill now (the root node is what /tree shows) and leave the session
-                # *steppable*: nothing generates until a client submits "start".
+                # Prefill now (the root node is what /tree shows), then park the session in
+                # `paused`: cells are ready and nothing is generating. `running` would be a
+                # lie that also disables the UI's Play button, since the client reads state
+                # to decide whether a stream is in flight.
                 await _request(session, Command("begin"), _is(NodeEvent))
+                await _request(session, Command("pause"), _is(StateEvent))
             except BaseException:
                 await asyncio.to_thread(actor.stop, REQUEST_TIMEOUT)
                 raise

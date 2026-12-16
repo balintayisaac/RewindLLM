@@ -34,13 +34,22 @@ export function Controls() {
 
   return (
     <div className="flex flex-wrap items-center gap-2 border-t border-stone-800 p-3">
-      <Btn testid="play" tone="primary" onClick={() => send("start")} disabled={disabled || runState === "running"}>
+      <Btn
+        testid="play"
+        tone="primary"
+        onClick={() => send("start")}
+        disabled={disabled || runState === "running" || runState === "done"}
+      >
         Play
       </Btn>
       <Btn testid="pause" onClick={() => send("pause")} disabled={disabled || runState !== "running"}>
         Pause
       </Btn>
-      <Btn testid="step" onClick={() => send("step")} disabled={disabled || runState !== "running"}>
+      <Btn
+        testid="step"
+        onClick={() => send("step")}
+        disabled={disabled || (runState !== "running" && runState !== "paused")}
+      >
         Step +1
       </Btn>
       <Btn

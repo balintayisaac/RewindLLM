@@ -10,9 +10,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # `uv venv --python 3.14` must be allowed to fetch an interpreter on a runner that
-  # does not ship one yet.
-  UV_PYTHON_DOWNLOADS: automatic
+  # Never let uv silently fetch a different interpreter than the one CI provisioned.
+  UV_PYTHON_DOWNLOADS: never
 
 jobs:
   engine:
@@ -20,11 +19,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: astral-sh/setup-uv@v5
+      # The interpreter is provisioned by setup-python, not by uv: `uv venv --python 3.14`
+      # failed on a runner that had no 3.14 to find (exit 2), and a CI job should not
+      # depend on a package manager's interpreter discovery.
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
           enable-cache: true
 
       # The pinned llama.cpp bundle (12 MB) and the test GGUF (644 MB) are keyed on
@@ -47,7 +52,7 @@ jobs:
       # Split from `make setup` so a failure names the command that failed: uv's
       # venv creation and its resolver fail for very different reasons.
       - name: create venv
-        run: uv venv --python 3.14
+        run: uv venv --python "$(python -c 'import sys; print(sys.executable)')"
 
       - name: install wheels
         run: uv pip install --python .venv/bin/python -r requirements.txt

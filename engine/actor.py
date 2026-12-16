@@ -17,9 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import json
 import queue
-import sqlite3
 import time
 import threading
 import uuid
@@ -27,6 +25,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
+from engine.export import write_json, write_sqlite
 from engine.kv_manager import KVManager, SeqPool
 from engine.llama_bindings import Context, Model
 from engine.sampler import SamplerConfig
@@ -105,11 +104,12 @@ class DoneEvent:
 class ExportEvent:
     path: str
     format: str
+    rows: dict[str, int] | None = None
     seq: int = 0
 
     def to_wire(self) -> dict:
         return {"type": "export", "path": self.path, "format": self.format,
-                "seq": self.seq}
+                "rows": self.rows, "seq": self.seq}
 
 
 AnyEvent = (NodeEvent | StateEvent | TreeEvent | TelemetryEvent | ErrorEvent
@@ -440,30 +440,22 @@ class SessionCore:
                               snapshot_count=stats.count)
 
     def export(self, path: Path) -> ExportEvent:
-        """Write ``tree.to_wire()`` as JSON or a one-table SQLite placeholder.
-
-        The real SQLite schema belongs to the export task; this is the actor hook.
-        """
+        """Write the trace: the pinned JSON shape, or the queryable SQLite v1 schema."""
         self._require_owner_thread()
         path = Path(path)
         wire = self._tree.to_wire()
         if path.suffix == ".json":
-            path.write_text(json.dumps(wire, indent=2), encoding="utf-8")
-            fmt = "json"
-        elif path.suffix in (".sqlite", ".sqlite3", ".db"):
-            conn = sqlite3.connect(path)
-            try:
-                conn.execute("CREATE TABLE IF NOT EXISTS trace "
-                             "(session_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
-                conn.execute("INSERT OR REPLACE INTO trace VALUES (?, ?)",
-                             (wire["session_id"], json.dumps(wire)))
-                conn.commit()
-            finally:
-                conn.close()
-            fmt = "sqlite"
-        else:
-            raise ValueError(f"unsupported export suffix {path.suffix!r}: use .json or .sqlite")
-        return ExportEvent(path=str(path), format=fmt)
+            write_json(wire, path)
+            rows = {"node": len(wire["nodes"]),
+                    "candidate": sum(len(node["candidates"]) for node in wire["nodes"]),
+                    "edge": len(wire["edges"])}
+            return ExportEvent(path=str(path), format="json", rows=rows)
+        if path.suffix in (".sqlite", ".sqlite3", ".db"):
+            rows = write_sqlite(wire, path,
+                                meta={"model_desc": self._model.desc,
+                                      "fingerprint": self._kv.fingerprint})
+            return ExportEvent(path=str(path), format="sqlite", rows=rows)
+        raise ValueError(f"unsupported export suffix {path.suffix!r}: use .json or .sqlite")
 
     # -- lifecycle ----------------------------------------------------------
     def close(self) -> None:

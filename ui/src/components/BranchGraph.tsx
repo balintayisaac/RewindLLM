@@ -24,21 +24,41 @@ export function BranchGraph() {
   const send = useStore((s) => s.send);
 
   const { placed, width, height, lanes } = useMemo(() => {
-    const pos = new Map<string, Placed>();
+    // Lanes are a property of the branch, not of insertion order: a child arrives
+    // *after* its siblings may already have descendants, so walking `order` and
+    // handing out lanes on arrival put a fork's continuation back on the parent's
+    // lane (it looked like the branches merged). Build the children map first, sort
+    // each list by step, then walk depth-first so a child's whole subtree keeps the
+    // lane it opened.
+    const children = new Map<string, NodeWire[]>();
+    for (const id of order) {
+      const n = byId[id];
+      if (!n || n.parent_id === null) continue;
+      const list = children.get(n.parent_id) ?? [];
+      list.push(n);
+      children.set(n.parent_id, list);
+    }
+    for (const list of children.values()) {
+      list.sort((a, b) => a.step_index - b.step_index || a.node_id.localeCompare(b.node_id));
+    }
+
     const laneOf = new Map<string, number>();
     let nextLane = 0;
-    const childCount = new Map<string, number>();
+    const visit = (id: string, lane: number) => {
+      laneOf.set(id, lane);
+      const kids = children.get(id) ?? [];
+      kids.forEach((kid, i) => visit(kid.node_id, i === 0 ? lane : nextLane++));
+    };
+    for (const id of order) {
+      const n = byId[id];
+      if (n && n.parent_id === null) visit(id, nextLane++);
+    }
+    for (const id of order) if (!laneOf.has(id)) laneOf.set(id, 0);   // defensive: never drop a node
+
+    const pos = new Map<string, Placed>();
     for (const id of order) {
       const n = byId[id];
       if (!n) continue;
-      if (n.parent_id === null) {
-        laneOf.set(id, nextLane++);
-      } else {
-        const seen = childCount.get(n.parent_id) ?? 0;
-        childCount.set(n.parent_id, seen + 1);
-        const parentLane = laneOf.get(n.parent_id) ?? 0;
-        laneOf.set(id, seen === 0 ? parentLane : nextLane++);
-      }
       pos.set(id, { node: n, x: n.step_index * DX + 14, y: (laneOf.get(id) ?? 0) * DY + 14 });
     }
     const placed = order.map((id) => pos.get(id)).filter((p): p is Placed => Boolean(p));
@@ -78,7 +98,7 @@ export function BranchGraph() {
           const isSelected = node.node_id === selectedId;
           const isForkChild = node.forced_token_id !== null;
           return (
-            <g key={node.node_id} data-testid="gnode" onClick={() => select(node.node_id)} onDoubleClick={() => send("resume_to", { node_id: node.node_id })} className="cursor-pointer">
+            <g key={node.node_id} data-testid="gnode" data-lane={Math.round(y / 28)} onClick={() => select(node.node_id)} onDoubleClick={() => send("resume_to", { node_id: node.node_id })} className="cursor-pointer">
               <title>{`${node.node_id} step ${node.step_index} · token ${node.token_id} · H=${node.entropy.toFixed(2)}`}</title>
               <circle
                 cx={x}

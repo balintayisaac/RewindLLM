@@ -78,3 +78,13 @@ Commit style is `type(scope): imperative summary` (`fix(engine): …`, `test(gat
 - A `--trace` flag for the server that writes the SQLite export on every session close.
 - A trace corpus: a handful of recorded sessions used as fixtures so UI regressions are testable
   without loading a model.
+
+
+## Releasing
+
+1. Fold `[Unreleased]` in `CHANGELOG.md` into a new version section, update the version in
+   `pyproject.toml`, commit, tag `vX.Y.Z`, push with `--tags`.
+2. Publish a GitHub release whose body is that version's changelog section verbatim.
+3. The `publish` workflow builds and uploads to PyPI via Trusted Publishing (OIDC) — no API
+   token lives in the repo. It needs a one-time pending publisher on PyPI for
+   `balintayisaac/RewindLLM`, workflow `publish.yml`, environment `pypi`.

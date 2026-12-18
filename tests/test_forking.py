@@ -166,7 +166,10 @@ def test_three_forks_are_independent(rig, model: Model, prompt_ids: list[int]) -
     row_b = tracers[1].last_logits().copy()
     ab_diff = int(np.count_nonzero(row_a != row_b))
     print(f"A vs B row diff: {ab_diff}")
-    assert ab_diff == GATE_VOCAB, "two branches share logits"
+    # Not `== GATE_VOCAB`: a single position out of 151,936 can land on the same
+    # float32 on another SIMD path (GitHub's runner measured 151,935 here while this
+    # box measures 151,936). The claim is "the rows are not shared", which 99% is.
+    assert ab_diff > GATE_VOCAB * 0.99, f"two branches share logits: only {ab_diff} of {GATE_VOCAB} differ"
 
     kv.seq_rm(leases[0], 0)
     assert kv.tail(leases[0]) is None, "the wipe did not empty branch A's lease"
@@ -181,7 +184,7 @@ def test_three_forks_are_independent(rig, model: Model, prompt_ids: list[int]) -
     cross_diff = int(np.count_nonzero(rebuilt != row_b))
     print(f"rebuilt A: diff vs A={own_diff}, diff vs B={cross_diff}")
     assert own_diff == 0, "restoring branch A did not reproduce its own row"
-    assert cross_diff == GATE_VOCAB, "restoring branch A leaked into B's row"
+    assert cross_diff > GATE_VOCAB * 0.99, f"restoring branch A leaked into B's row: only {cross_diff} differ"
 
     # 5. repeatability: a reused lease forked the same way is the same branch
     pool.release(leases[2])

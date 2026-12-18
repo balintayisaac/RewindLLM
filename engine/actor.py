@@ -447,22 +447,26 @@ class SessionCore:
                               kv_disk_bytes=stats.disk_bytes,
                               snapshot_count=stats.count)
 
+    def _meta(self) -> dict[str, str]:
+        """What a trace must carry to be verifiable: model identity and geometry."""
+        return {"model_desc": self._model.desc,
+                "fingerprint": self._kv.fingerprint,
+                "n_ctx": str(self._cfg.n_ctx),
+                "n_seq_max": str(self._cfg.n_seq_max)}
+
     def export(self, path: Path) -> ExportEvent:
         """Write the trace: the pinned JSON shape, or the queryable SQLite v1 schema."""
         self._require_owner_thread()
         path = Path(path)
         wire = self._tree.to_wire()
         if path.suffix == ".json":
-            write_json(wire, path, meta={"model_desc": self._model.desc,
-                                        "fingerprint": self._kv.fingerprint})
+            write_json(wire, path, meta=self._meta())
             rows = {"node": len(wire["nodes"]),
                     "candidate": sum(len(node["candidates"]) for node in wire["nodes"]),
                     "edge": len(wire["edges"])}
             return ExportEvent(path=str(path), format="json", rows=rows)
         if path.suffix in (".sqlite", ".sqlite3", ".db"):
-            rows = write_sqlite(wire, path,
-                                meta={"model_desc": self._model.desc,
-                                      "fingerprint": self._kv.fingerprint})
+            rows = write_sqlite(wire, path, meta=self._meta())
             return ExportEvent(path=str(path), format="sqlite", rows=rows)
         raise ValueError(f"unsupported export suffix {path.suffix!r}: use .json or .sqlite")
 

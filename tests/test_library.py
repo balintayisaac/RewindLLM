@@ -14,11 +14,13 @@ from pathlib import Path
 import pytest
 
 from engine.llama_bindings import Context, Model, load_libraries
+from engine.export import read_meta
 from engine.kv_manager import KVManager
 from engine.actor import SessionCore
 from engine.sampler import SamplerConfig
 from engine.tracer import Tracer
-from rewindllm import Session, TraceMismatch, assert_trace, load_trace, trace
+from rewindllm import (Session, TraceMismatch, UnsupportedTrace, assert_trace,
+                       load_trace, trace)
 
 PROMPT = "Once upon a time"
 GEOMETRY = {"n_ctx": 256, "n_seq_max": 2, "max_tokens": 16}
@@ -231,6 +233,81 @@ def test_a_changed_model_description_names_both(monkeypatch: pytest.MonkeyPatch,
     with pytest.raises(TraceMismatch, match="some other model") as caught:
         assert_trace(saved, model=model)
     assert model.desc in str(caught.value)
+
+
+# -- polish: what a trace must be able to prove --------------------------------
+def test_assert_trace_refuses_a_forked_trace(model: Model, tmp_path: Path) -> None:
+    """A forced token was decoded, not drawn: asserting it would report a false change."""
+    with Session(model=model, prompt=PROMPT, spill_dir=tmp_path / "spill",
+                 **GEOMETRY) as session:
+        session.run(3)
+        parent = session.node("n0002")
+        chosen = min(parent.candidates, key=lambda c: (c.prob, c.token_id))
+        session.fork("n0002", chosen.token_id)
+        saved = session.export(tmp_path / "forked.json")
+    with pytest.raises(UnsupportedTrace) as caught:
+        assert_trace(saved, model=model)
+    message = str(caught.value)
+    assert "forced token" in message
+    assert str(chosen.token_id) in message
+    assert "rewindllm diff" in message
+    # a prefix that stops before the fork is still checkable
+    assert assert_trace(saved, model=model, at=1).ok
+
+
+def test_assert_trace_uses_the_geometry_recorded_in_meta(model: Model,
+                                                         tmp_path: Path) -> None:
+    saved = trace(PROMPT, n=3, model=model, n_ctx=512, n_seq_max=2, max_tokens=16,
+                  spill_dir=tmp_path / "spill").save(tmp_path / "wide.json")
+    result = assert_trace(saved, model=model)          # no geometry passed by the caller
+    assert result.ok and result.mismatch == ""
+    assert result.checked == 4
+    assert read_meta(saved)["n_ctx"] == "512"
+
+
+def test_a_trace_without_geometry_is_refused_before_any_decode(
+        model: Model, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    saved = _trace(model, tmp_path, n=3).save(tmp_path / "old.json")
+    _edit(saved, lambda data: (data["meta"].pop("n_ctx"),
+                               data["meta"].pop("n_seq_max")))
+    decodes: list[int] = []
+    real = KVManager.decode
+
+    def counting(self, *args, **kwargs):
+        decodes.append(1)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(KVManager, "decode", counting)
+    with pytest.raises(UnsupportedTrace, match="predates the geometry"):
+        assert_trace(saved, model=model)
+    assert decodes == [], "a geometry-less trace must be refused before any decode"
+
+
+def test_an_edited_geometry_fails_the_fingerprint_check(model: Model,
+                                                        tmp_path: Path) -> None:
+    saved = _trace(model, tmp_path, n=2).save(tmp_path / "edited-geometry.json")
+    _edit(saved, lambda data: data["meta"].__setitem__("n_ctx", "512"))
+    with pytest.raises(TraceMismatch) as caught:
+        assert_trace(saved, model=model)
+    message = str(caught.value)
+    assert "fingerprint" in message and "n_ctx=512" in message
+
+
+def test_meta_geometry_does_not_change_a_diff(model: Model, tmp_path: Path) -> None:
+    """meta is metadata: two traces that differ only there describe the same tokens."""
+    from dataclasses import asdict
+
+    from engine.diff import diff_paths, divergence_summary
+
+    saved = _trace(model, tmp_path, n=3).save(tmp_path / "diff-base.json")
+    left = json.loads(saved.read_text(encoding="utf-8"))
+    right = json.loads(saved.read_text(encoding="utf-8"))
+    right["meta"]["n_ctx"] = "512"
+    right["meta"]["n_seq_max"] = "3"
+    assert left["meta"] != right["meta"]
+    assert asdict(diff_paths(left, right)) == asdict(diff_paths(left, left))
+    assert divergence_summary(diff_paths(left, right)) == \
+        divergence_summary(diff_paths(left, left))
 
 
 def test_an_unknown_schema_is_a_clear_error(model: Model, tmp_path: Path) -> None:

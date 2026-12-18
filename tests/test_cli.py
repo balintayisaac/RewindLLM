@@ -119,6 +119,34 @@ def test_fork_prints_the_branch_and_writes_it(traces: dict[str, Path]) -> None:
                 if node["parent_id"] == parent["node_id"]]) == 2
 
 
+def test_assert_refuses_a_forked_trace_with_an_explanation(
+        traces: dict[str, Path]) -> None:
+    payload = json.loads(traces["a"].read_text(encoding="utf-8"))
+    parent = payload["nodes"][2]
+    token = min(parent["candidates"], key=lambda c: c["prob"])["token_id"]
+    forked = traces["dir"] / "forked.json"
+    made = cli("fork", str(traces["a"]), "--node", parent["node_id"],
+               "--token", str(token), "-n", "1", "--out", str(forked))
+    assert made.returncode == 0, made.stderr
+    refused = cli("assert", str(forked))
+    assert refused.returncode == 2, (refused.stdout, refused.stderr)
+    assert refused.stdout == ""
+    assert "forced token" in refused.stderr
+    assert "rewindllm diff" in refused.stderr
+
+
+def test_assert_refuses_a_trace_without_geometry(traces: dict[str, Path]) -> None:
+    stripped = traces["dir"] / "no-geometry.json"
+    data = json.loads(traces["a"].read_text(encoding="utf-8"))
+    data["meta"].pop("n_ctx")
+    data["meta"].pop("n_seq_max")
+    stripped.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    refused = cli("assert", str(stripped))
+    assert refused.returncode == 2, (refused.stdout, refused.stderr)
+    assert "predates the geometry" in refused.stderr
+    assert "export" in refused.stderr and refused.stdout == ""
+
+
 def test_usage_and_io_errors_exit_two(traces: dict[str, Path]) -> None:
     assert cli("run").returncode == 2                   # --prompt is required
     missing = cli("diff", str(traces["a"]), str(traces["dir"] / "nope.json"))

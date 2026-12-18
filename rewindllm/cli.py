@@ -17,7 +17,8 @@ from pathlib import Path
 from engine.diff import diff_paths, divergence_summary
 from engine.export import read_meta
 from engine.sampler import SamplerConfig
-from rewindllm import (Session, TraceMismatch, assert_trace, load_trace, trace)
+from rewindllm import (Session, TraceMismatch, UnsupportedTrace, assert_trace,
+                       load_trace, trace)
 
 DEFAULT_N = 32
 DEFAULT_FORK_N = 8
@@ -159,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return int(args.func(args))
-    except TraceMismatch as exc:
+    except (TraceMismatch, UnsupportedTrace) as exc:
         print(f"rewindllm: {exc}", file=sys.stderr)
         return 2
     except (OSError, ValueError, RuntimeError, KeyError) as exc:

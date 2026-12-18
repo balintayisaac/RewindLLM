@@ -29,8 +29,8 @@ from engine.sampler import SamplerConfig
 from engine.tracer import RngState
 from engine.tree import SessionTree, TokenNode
 
-__all__ = ["Session", "Trace", "TraceAssertion", "TraceMismatch", "trace",
-           "assert_trace", "load_trace", "default_model_path"]
+__all__ = ["Session", "Trace", "TraceAssertion", "TraceMismatch", "UnsupportedTrace",
+           "trace", "assert_trace", "load_trace", "default_model_path"]
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL = ROOT / ".models" / "qwen2.5-0.5b-instruct-q8_0.gguf"
@@ -41,6 +41,15 @@ _SQLITE_SUFFIXES = (".sqlite", ".sqlite3", ".db")
 
 class TraceMismatch(RuntimeError):
     """The trace was recorded against a different model; replaying it would lie."""
+
+
+class UnsupportedTrace(RuntimeError):
+    """The trace cannot be *replayed*, so asserting it would report a false regression.
+
+    Two cases: a node on the checked path is a fork's forced token (decoded, not drawn —
+    sampling cannot reproduce it), or the trace predates the metadata that names the
+    context geometry its fingerprint was built from.
+    """
 
 
 @dataclass(frozen=True)
@@ -364,14 +373,33 @@ def assert_trace(path: str | Path, *, model: str | Path | Model | None = None,
         raise ValueError(f"{path}: unsupported trace schema {payload.get('schema')!r}; "
                          f"this build reads {SCHEMA!r}")
     meta = read_meta(path)
-    missing = [key for key in ("model_desc", "fingerprint", "n_ctx", "n_seq_max")
-               if key not in meta]
-    if missing:
-        raise ValueError(f"{path}: the trace is missing meta {missing}; save it with "
-                         "rewindllm.trace()/Trace.save() so it carries its identity")
     path_nodes = _active_path(payload)
     if not path_nodes:
         raise ValueError(f"{path}: the trace has no nodes to replay")
+    checked = len(path_nodes) if at is None else max(0, min(int(at), len(path_nodes)))
+    # Everything below refuses *before* the model is resolved and before any decode:
+    # an unverifiable trace must never be reported as a changed token.
+    if "n_ctx" not in meta or "n_seq_max" not in meta:
+        raise UnsupportedTrace(
+            f"{path}: this trace predates the geometry metadata (meta.n_ctx/"
+            f"n_seq_max), so the context fingerprint it was recorded under cannot be "
+            f"rebuilt and replay would be reported as a model mismatch. Re-export it "
+            f"with rewindllm (Session.export / Trace.save) or with "
+            f"POST /sessions/{{id}}/export on a current build, then assert again.")
+    for index in range(checked):
+        node = path_nodes[index]
+        if node.get("forced_token_id") is not None:
+            raise UnsupportedTrace(
+                f"{path}: step {index} (pos {node['pos']}) is the forced token "
+                f"{node['forced_token_id']} of a fork. It was decoded, not drawn, so "
+                f"replay cannot reproduce it by sampling — asserting this branch would "
+                f"report a regression that does not exist. Compare it instead with "
+                f"`rewindllm diff <parent-trace> {path}`.")
+    missing = [key for key in ("model_desc", "fingerprint") if key not in meta]
+    if missing:
+        raise UnsupportedTrace(
+            f"{path}: the trace is missing meta {missing}, so its model identity cannot "
+            f"be verified; re-export it with rewindllm or POST /sessions/{{id}}/export")
     prompt_tokens = list(payload["prompt_tokens"])
 
     resolved, owns_model = _resolve_model(model)
@@ -396,7 +424,6 @@ def assert_trace(path: str | Path, *, model: str | Path | Model | None = None,
                 f"n_seq_max={n_seq_max})")
         core.begin()
         replayed = [core._tree.get(core.active_node_id)]
-        checked = len(path_nodes) if at is None else max(0, min(int(at), len(path_nodes)))
         for _ in range(1, checked):
             core.step()
             replayed.append(core._tree.get(core.active_node_id))

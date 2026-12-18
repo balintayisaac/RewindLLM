@@ -14,6 +14,8 @@ export function TopBar() {
   const runState = useStore((s) => s.runState);
   const telemetry = useStore((s) => s.telemetry);
   const detach = useStore((s) => s.detach);
+  const trace = useStore((s) => s.trace);
+  const closeTrace = useStore((s) => s.closeTrace);
 
   return (
     <header className="flex flex-wrap items-center gap-3 border-b border-stone-800 bg-stone-950/80 px-4 py-2 backdrop-blur">
@@ -43,6 +45,26 @@ export function TopBar() {
             className="ml-auto rounded bg-stone-800 px-2 py-1 text-[11px] text-stone-300 hover:bg-stone-700"
           >
             New session
+          </button>
+        </>
+      )}
+      {trace && (
+        <>
+          <span
+            data-testid="trace-banner"
+            className="rounded border border-sky-700/60 bg-sky-950/50 px-2 py-0.5 text-[11px] text-sky-200"
+            title="Imported traces are replayed from their recorded fields. Nothing is generated, and no model is loaded."
+          >
+            read-only trace · imported {trace.nodes} nodes · no model loaded
+          </span>
+          <button
+            type="button"
+            data-testid="trace-close"
+            onClick={() => void closeTrace()}
+            title="Close this trace and go back to the prompt form"
+            className="ml-auto rounded bg-stone-800 px-2 py-1 text-[11px] text-stone-300 hover:bg-stone-700"
+          >
+            Close trace
           </button>
         </>
       )}

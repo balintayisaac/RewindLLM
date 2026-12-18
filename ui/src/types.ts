@@ -85,3 +85,36 @@ export interface Command {
   token_id?: number;
   cfg?: CfgWire;
 }
+
+/** One aligned step of a branch diff (engine/diff.py::StepDelta via server _step_wire). */
+export interface DiffStep {
+  step_index: number;
+  pos_a: number | null;
+  pos_b: number | null;
+  token_a: number | null;
+  token_b: number | null;
+  text_a: string | null;
+  text_b: string | null;
+  prob_a: number | null;
+  prob_b: number | null;
+  entropy_a: number | null;
+  entropy_b: number | null;
+  kind: "same" | "text" | "prob" | "logit" | "diverged" | "a_ended" | "b_ended";
+}
+
+export interface DiffWire {
+  prefix_len: number;
+  first_divergence: DiffStep | null;
+  logit_deltas: { max: number; mean: number; count: number };
+  sampler_changed: boolean;
+  rng_diverged_at: number | null;
+  meta: Record<string, unknown>;
+  steps: DiffStep[];
+}
+
+export interface TraceInfo {
+  trace_id: string;
+  nodes: number;
+  tips: string[];
+  created_ms: number;
+}

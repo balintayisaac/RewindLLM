@@ -1,11 +1,11 @@
 import { create } from "zustand";
 import { api, ApiError, deleteSessionOnUnload, streamUrl } from "./api";
 import { fmtBytes } from "./heat";
-import type { Command, NodeWire, SessionInfo, Telemetry, TreeWire, WireEvent } from "./types";
+import type { Command, NodeWire, SessionInfo, Telemetry, DiffWire, TraceInfo, TreeWire, WireEvent } from "./types";
 
 type Conn = "idle" | "connecting" | "live" | "retrying" | "closed";
 export type Severity = "info" | "warn" | "error";
-type NoticeTag = "transport" | "create" | "command" | "export" | "engine" | "resync" | "detach";
+type NoticeTag = "transport" | "create" | "command" | "export" | "engine" | "resync" | "detach" | "trace" | "diff";
 
 /**
  * One user-visible message. Every failure path in this module ends here: a
@@ -41,8 +41,19 @@ interface State {
   fork: PendingFork | null;
   conn: Conn;
   notices: Notice[];
+  /** An imported trace replayed read-only: no websocket, no model, no commands. */
+  trace: TraceInfo | null;
+  /** The imported payload, kept so two of its nodes can be diffed via POST /diff. */
+  tracePayload: TreeWire | null;
+  /** The comparison currently shown in the inspector, if any. */
+  diff: DiffWire | null;
+  diffWith: string | null;
 
   create: (prompt: string, maxTokens: number) => Promise<void>;
+  openTrace: (file: File) => Promise<void>;
+  closeTrace: () => Promise<void>;
+  compareWith: (otherId: string) => Promise<void>;
+  clearDiff: () => void;
   attach: (id: string) => void;
   detach: () => Promise<void>;
   send: (op: string, extra?: Partial<Command>) => void;
@@ -148,6 +159,10 @@ export const useStore = create<State>()((set, get) => ({
   fork: null,
   conn: "idle",
   notices: [],
+  trace: null,
+  tracePayload: null,
+  diff: null,
+  diffWith: null,
 
   async create(prompt, maxTokens) {
     if (get().creating) return;
@@ -156,6 +171,7 @@ export const useStore = create<State>()((set, get) => ({
     try {
       // A detach whose DELETE is still in flight would make this POST a 409.
       if (get().session) await get().detach();
+      if (get().trace) await get().closeTrace();
       await ending;
       const session = await api.createSession({
         prompt,
@@ -289,6 +305,8 @@ export const useStore = create<State>()((set, get) => ({
       fork: null,
       exporting: null,
       conn: "closed",
+      diff: null,
+      diffWith: null,
     });
     if (!s) return;
     // The server serves one session at a time, so a client-side detach that
@@ -353,7 +371,7 @@ export const useStore = create<State>()((set, get) => ({
   select(id) {
     // Any explicit pick — including Escape's null — stops the inspector from
     // jumping to the next generated token.
-    set({ selectedId: id, follow: false });
+    set({ selectedId: id, follow: false, diff: null, diffWith: null });
   },
 
   apply(ev) {
@@ -511,6 +529,88 @@ export const useStore = create<State>()((set, get) => ({
     } finally {
       if (get().exporting) set({ exporting: null });
     }
+  },
+
+  async openTrace(file) {
+    clearNotices("trace");
+    let payload: unknown;
+    try {
+      payload = JSON.parse(await file.text());
+    } catch (e) {
+      notify("trace", "error", "That file is not a trace", `${file.name}: ${describe(e)}`);
+      return;
+    }
+    try {
+      if (get().session) await get().detach();
+      if (get().trace) await get().closeTrace();
+      const info = await api.importTrace(payload);
+      const tree = await api.traceTree(info.trace_id);
+      const byId = rebuild(tree.nodes);
+      const focus =
+        (tree.active_node_id && byId[tree.active_node_id] ? tree.active_node_id : null) ?? tree.nodes[0]?.node_id ?? null;
+      set({
+        trace: info,
+        tracePayload: tree,
+        session: null,
+        byId,
+        activeId: focus,
+        selectedId: focus,
+        follow: false,
+        runState: "trace",
+        lastSeq: -1,
+        telemetry: null,
+        fork: null,
+        exporting: null,
+        conn: "closed",
+        diff: null,
+        diffWith: null,
+      });
+      notify("trace", "info", `Opened ${file.name}`, `${info.nodes} nodes · ${info.tips.length} tip${info.tips.length === 1 ? "" : "s"} · read-only`);
+    } catch (e) {
+      notify("trace", "error", "Could not open that trace", describe(e));
+    }
+  },
+
+  async closeTrace() {
+    const t = get().trace;
+    set({
+      trace: null,
+      tracePayload: null,
+      byId: {},
+      activeId: null,
+      selectedId: null,
+      follow: true,
+      runState: "new",
+      conn: "idle",
+      diff: null,
+      diffWith: null,
+    });
+    if (t) {
+      try {
+        await api.deleteTrace(t.trace_id);
+      } catch {
+        // The server keeps at most 8 traces and evicts the oldest; a leftover is harmless.
+      }
+    }
+  },
+
+  async compareWith(otherId) {
+    const selected = get().selectedId;
+    if (!selected || selected === otherId) return;
+    const s = get().session;
+    const payload = get().tracePayload;
+    try {
+      const diff = s
+        ? await api.diffSession(s.session_id, selected, otherId)
+        : await api.diffTraces(payload, payload, selected, otherId);
+      set({ diff, diffWith: otherId });
+    } catch (e) {
+      notify("diff", "error", "Could not compare those branches", describe(e));
+    }
+  },
+
+  clearDiff() {
+    set({ diff: null, diffWith: null });
   },
 }));
 

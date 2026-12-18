@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { fmtBits, fmtNum, fmtProb, visible } from "../heat";
 import { childrenOf, useStore } from "../store";
+import { DiffPanel } from "./DiffPanel";
 
 /** Top-10 native probabilities for the selected node, plus the fork action.
  *  Bars are widths of `prob` (the model's T=1 probability, not the sampler's
@@ -12,6 +13,11 @@ export function Inspector() {
   const select = useStore((s) => s.select);
   const fork = useStore((s) => s.fork);
   const conn = useStore((s) => s.conn);
+  const readOnly = useStore((s) => s.trace !== null);
+  const diff = useStore((s) => s.diff);
+  const diffWith = useStore((s) => s.diffWith);
+  const compareWith = useStore((s) => s.compareWith);
+  const clearDiff = useStore((s) => s.clearDiff);
   const node = selectedId ? byId[selectedId] : undefined;
 
   // Escape closes the inspector: selection is the only thing it shows, so
@@ -42,6 +48,9 @@ export function Inspector() {
   const kids = childrenOf(byId, node.node_id);
   const maxProb = node.candidates.reduce((m, c) => (c.prob > m ? c.prob : m), 0);
   const live = conn === "live";
+  const others = Object.values(byId)
+    .filter((n) => n.node_id !== node.node_id)
+    .sort((a, b) => a.step_index - b.step_index || a.node_id.localeCompare(b.node_id));
 
   return (
     <div className="flex h-full flex-col gap-3 overflow-y-auto p-4 text-sm">
@@ -100,11 +109,15 @@ export function Inspector() {
                   <button
                     type="button"
                     data-testid="candidate"
-                    disabled={fork !== null}
+                    disabled={fork !== null || readOnly}
                     aria-busy={pending}
                     aria-label={`Fork at step ${node.step_index} with ${candidateText}, rank ${c.rank}, probability ${fmtProb(c.prob)}, logit ${fmtNum(c.logit)}`}
                     onClick={() => send("fork", { node_id: node.node_id, token_id: c.token_id })}
-                    title={`Fork from step ${node.step_index} with token ${c.token_id} (p=${c.prob.toFixed(6)}, logit=${fmtNum(c.logit)})`}
+                    title={
+                      readOnly
+                        ? "read-only trace: forking needs a live session and a model"
+                        : `Fork from step ${node.step_index} with token ${c.token_id} (p=${c.prob.toFixed(6)}, logit=${fmtNum(c.logit)})`
+                    }
                     className="group flex w-full items-center gap-2 rounded px-1 py-0.5 text-left hover:bg-stone-800 disabled:cursor-wait disabled:opacity-60 disabled:hover:bg-transparent"
                   >
                     <span className="w-4 shrink-0 text-right font-mono text-[10px] text-stone-500">{c.rank}</span>
@@ -131,9 +144,33 @@ export function Inspector() {
           </ul>
         )}
         <p className="mt-1 text-[11px] text-stone-500">
-          Select a candidate to fork this branch at step {node.step_index} with that token. The highlighted bar is the
-          token this node actually emitted.
+          {readOnly
+            ? "Read-only trace: candidates are shown as they were recorded; forking needs a live session and a model."
+            : `Select a candidate to fork this branch at step ${node.step_index} with that token. The highlighted bar is the token this node actually emitted.`}
         </p>
+      </div>
+
+      <div className="flex flex-col gap-1 text-xs text-stone-400">
+        <label className="flex items-center gap-2">
+          <span className="shrink-0 uppercase tracking-wide">Compare with</span>
+          <select
+            data-testid="diff-with"
+            value={diffWith ?? ""}
+            onChange={(e) => {
+              if (e.target.value) void compareWith(e.target.value);
+            }}
+            disabled={others.length === 0}
+            className="min-w-0 flex-1 rounded border border-stone-700 bg-stone-900 px-1.5 py-1 font-mono text-[11px] text-stone-200 focus:border-emerald-500 disabled:opacity-50"
+          >
+            <option value="">{others.length === 0 ? "no other node yet" : "pick a node…"}</option>
+            {others.map((n) => (
+              <option key={n.node_id} value={n.node_id}>
+                {n.node_id} · step {n.step_index} · {visible(n.token_text) || `#${n.token_id}`}
+              </option>
+            ))}
+          </select>
+        </label>
+        {diff && <DiffPanel diff={diff} onClose={clearDiff} />}
       </div>
 
       <div className="flex flex-wrap gap-2">

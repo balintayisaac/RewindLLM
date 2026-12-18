@@ -1,4 +1,4 @@
-import type { SessionInfo, TreeWire } from "./types";
+import type { DiffWire, SessionInfo, TraceInfo, TreeWire } from "./types";
 
 // In dev the vite proxy answers /api and strips the prefix; a production build
 // is served by the engine itself, so the API is at the origin root. Override
@@ -86,6 +86,28 @@ export const api = {
   },
   deleteSession(id: string): Promise<void> {
     return rest<void>(`/sessions/${id}`, { method: "DELETE" });
+  },
+  /** A trace is parsed and stored without a model; an exported file is 60–300 kB. */
+  importTrace(payload: unknown): Promise<TraceInfo> {
+    return rest<TraceInfo>("/traces", { method: "POST", body: JSON.stringify(payload) }, 60_000);
+  },
+  traceTree(id: string): Promise<TreeWire> {
+    return rest<TreeWire>(`/traces/${id}/tree`);
+  },
+  deleteTrace(id: string): Promise<void> {
+    return rest<void>(`/traces/${id}`, { method: "DELETE" });
+  },
+  diffSession(id: string, node_a: string, node_b: string): Promise<DiffWire> {
+    return rest<DiffWire>(`/sessions/${id}/diff`, {
+      method: "POST",
+      body: JSON.stringify({ node_a, node_b }),
+    });
+  },
+  diffTraces(a: unknown, b: unknown, node_a?: string, node_b?: string): Promise<DiffWire> {
+    return rest<DiffWire>("/diff", {
+      method: "POST",
+      body: JSON.stringify({ a, b, node_a, node_b }),
+    });
   },
 };
 

@@ -18,6 +18,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 - `Session.release(node_id)` and `SessionCore.release(node_id)`: drop the KV lease holding a node's
   branch while keeping the node itself resumable from its snapshot.
 
+### Added
+
+- **Open a trace read-only.** A JSON trace exported here (or sent to you) can be opened in the UI with no model and no session: `POST /traces` validates and stores it (8 MiB cap, 8 kept), and the token stream, inspector and branch graph replay it. Forking is disabled and the banner says so — a trace is evidence, not a live KV cache.
+- **Side-by-side branch diff.** Pick any other node under `Compare with` in the inspector: `POST /sessions/{id}/diff` and `POST /diff` align both root-to-tip paths, mark the first divergence, and report per-step tokens and probabilities, the largest logit delta, whether the sampler changed and where the RNG diverged.
+
 ## [0.1.0] — 2026-12-18
 
 ### Added

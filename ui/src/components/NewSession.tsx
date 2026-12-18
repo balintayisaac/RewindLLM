@@ -7,6 +7,7 @@ const MAX_TOKENS_LIMIT = 200;
 export function NewSession() {
   const create = useStore((s) => s.create);
   const creating = useStore((s) => s.creating);
+  const openTrace = useStore((s) => s.openTrace);
   const [prompt, setPrompt] = useState(PROMPT);
   const [maxTokens, setMaxTokens] = useState("48");
 
@@ -76,6 +77,27 @@ export function NewSession() {
           max tokens must be a whole number from 1 to {MAX_TOKENS_LIMIT}.
         </p>
       )}
+      <div className="flex flex-wrap items-center gap-3 rounded border border-stone-800 bg-stone-900/40 px-3 py-2 text-xs text-stone-400">
+        <span className="font-semibold text-stone-300">Have a trace?</span>
+        <label className="cursor-pointer rounded bg-stone-800 px-2 py-1 text-stone-200 hover:bg-stone-700 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-emerald-400">
+          Open a trace…
+          <input
+            data-testid="trace-open"
+            type="file"
+            accept=".json,.rewind,application/json"
+            className="sr-only"
+            disabled={creating}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) void openTrace(file);
+            }}
+          />
+        </label>
+        <span className="text-[11px] text-stone-500">
+          A JSON trace exported here (or sent to you) replays read-only — no model, no server session.
+        </span>
+      </div>
       <p className="text-[11px] leading-relaxed text-stone-500">
         Colour is Shannon entropy of the model&apos;s native T=1 distribution over the full vocabulary: green is
         certain, red is 4+ bits of ambiguity. The number is always in the inspector and in each token&apos;s tooltip;

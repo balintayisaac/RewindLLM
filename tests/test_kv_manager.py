@@ -213,7 +213,9 @@ def test_same_ancestor_two_continuations_are_distinct(ctx: Context, kv: KVManage
     assert not np.array_equal(logits_1, logits_2)
     diff = int(np.count_nonzero(logits_1 != logits_2))
     print(f"branch rows differ in {diff} of {logits_1.size} floats")
-    assert diff == logits_1.size, f"only {diff} floats differ between branches"
+    # 99%, not 100%: on another SIMD path one float32 out of 151,936 can coincide
+    # (GitHub's runner measured 151,935 differing for the same claim in test_forking).
+    assert diff > logits_1.size * 0.99, f"only {diff} floats differ between branches"
 
 
 def test_snapshot_at_wrong_position_raises(ctx: Context, kv: KVManager) -> None:

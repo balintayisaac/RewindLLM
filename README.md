@@ -162,6 +162,38 @@ the geometry rather than reporting a spurious divergence.
 That is the whole point of the project in one line: a generation becomes a
 fixture you can diff, assert, and rewind.
 
+## Branch from the terminal, and from an agent
+
+Two more commands use the same forks the UI does:
+
+```console
+$ rewindllm sweep --prompt "A list of three fruits is:" -n 4 -k 4 --depth 2
+sweep n0004: 4 candidates · depth 2 · ranked by mean log-prob of the continuation
+  rank 2  forced     13  mean_logprob -0.166  mean_H 1.22 bits  depth  '. is the'
+  rank 0  forced     11  mean_logprob -0.214  mean_H 1.09 bits  depth  ', banana.'
+  rank 1  forced    323  mean_logprob -0.829  mean_H 2.79 bits  depth  ' and. If'
+  rank 3  forced    320  mean_logprob -1.467  mean_H 3.26 bits  depth  ' (), and'
+
+$ rewindllm compare --prompt "A list of three fruits is:" -n 4 --temps 0,0.8,1.3 --depth 4
+compare n0005 (anchor 323 'and'): 3 samplers · depth 4
+  T=0.0  seed 0  mean_logprob -0.818  mean_H 3.16 bits  depth  '. If the probability'
+  T=0.8  seed 0  mean_logprob -0.917  mean_H 3.11 bits  depth  '. The list is'
+  T=1.3  seed 0  mean_logprob -1.324  mean_H 3.11 bits  depth  '. The list must'
+```
+
+`fork` takes a saved trace and forces one token at one node; `diff` compares two
+traces; a trace opened from the UI's **Open trace** button is read-only replay with no
+model loaded, and any node can be compared side by side with **Compare with**.
+
+For agents there is a dependency-free MCP stdio server (`mcp_server/server.py`) exposing
+`trace`, `fork`, `sweep`, `compare_samplers`, `diff` and `assert_trace`:
+
+```json
+{"mcpServers": {"rewindllm": {"command": ".venv/bin/python",
+  "args": ["-m", "mcp_server.server"],
+  "env": {"REWINDLLM_MODEL": ".models/qwen2.5-0.5b-instruct-q8_0.gguf"}}}}
+```
+
 ## How it works
 
 <p align="center">

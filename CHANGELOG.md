@@ -10,6 +10,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ### Added
 
+- **MCP stdio server** (`python -m mcp_server.server`, no extra dependency): six tools —
+  `trace`, `fork`, `sweep`, `compare_samplers`, `diff`, `assert_trace` — so an agent can
+  inspect, fork and assert its own generations. Protocol frames are newline-delimited
+  JSON-RPC 2.0; tool failures come back as `isError` results, never a crash.
+
 - **KV accounting in the API and the UI**: `TelemetryEvent` now carries the measured
   `kv_bytes_per_token`, `kv_total_bytes`, `kv_budget_bytes`, and the last step and last
   fork/resume wall times; a collapsible **Accounting** strip under the header shows them

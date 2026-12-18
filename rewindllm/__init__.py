@@ -28,10 +28,12 @@ from engine.llama_bindings import Model, load_libraries
 from engine.sampler import SamplerConfig
 from engine.tracer import RngState
 from engine.tree import SessionTree, TokenNode
+from rewindllm.compare import SamplerComparison, SamplerOutcome, compare_samplers
 from rewindllm.sweep import BranchOutcome, SweepResult, sweep
 
 __all__ = ["Session", "Trace", "TraceAssertion", "TraceMismatch", "UnsupportedTrace",
            "sweep", "SweepResult", "BranchOutcome",
+           "compare_samplers", "SamplerComparison", "SamplerOutcome",
            "trace", "assert_trace", "load_trace", "default_model_path"]
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -199,7 +201,7 @@ class Session:
     def fork(self, node_id: str, token_id: int,
              cfg: SamplerConfig | dict | None = None) -> TokenNode:
         self._check("fork")
-        chosen = self._sampler(cfg) if cfg is not None else None
+        chosen = _sampler(cfg) if cfg is not None else None
         return self._node(self._core.fork(node_id, token_id, chosen))
 
     def rewind(self, node_id: str) -> None:

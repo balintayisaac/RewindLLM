@@ -18,7 +18,7 @@ from engine.diff import diff_paths, divergence_summary
 from engine.export import read_meta
 from engine.sampler import SamplerConfig
 from rewindllm import (Session, TraceMismatch, UnsupportedTrace, assert_trace,
-                       load_trace, sweep, trace)
+                       compare_samplers, load_trace, sweep, trace)
 
 DEFAULT_N = 32
 DEFAULT_FORK_N = 8
@@ -84,6 +84,25 @@ def build_parser() -> argparse.ArgumentParser:
     sweep.add_argument("--min-p", type=float, default=0.05)
     sweep.add_argument("--seed", type=int, default=0)
     sweep.set_defaults(func=_sweep)
+
+    compare = sub.add_parser("compare",
+                             help="sample the same node under several sampler configs")
+    compare.add_argument("--prompt", required=True)
+    compare.add_argument("-n", "--tokens", type=int, default=8,
+                         help="tokens to replay before the anchor (default: 8)")
+    compare.add_argument("--node", default=None,
+                         help="anchor node (default: the tip after the replay)")
+    compare.add_argument("--temps", required=True,
+                         help="comma-separated temperatures, e.g. 0,0.8,1.2")
+    compare.add_argument("--depth", type=int, default=6,
+                         help="continuation steps per sampler (default: 6)")
+    compare.add_argument("--model", type=Path, default=None)
+    compare.add_argument("--json", action="store_true")
+    compare.add_argument("--top-k", type=int, default=40)
+    compare.add_argument("--top-p", type=float, default=0.95)
+    compare.add_argument("--min-p", type=float, default=0.05)
+    compare.add_argument("--seed", type=int, default=0)
+    compare.set_defaults(func=_compare)
     return parser
 
 
@@ -194,6 +213,34 @@ def _sweep(args: argparse.Namespace) -> int:
         print(f"  rank {b.rank:<2} forced {b.forced_token_id:>6}  "
               f"mean_logprob {b.mean_logprob:+.3f}  mean_H {b.mean_entropy:.2f} bits  "
               f"{b.end_reason:<6} {text!r}")
+    return 0
+
+
+def _compare(args: argparse.Namespace) -> int:
+    try:
+        temps = [float(x) for x in args.temps.split(",") if x.strip() != ""]
+    except ValueError:
+        raise ValueError(f"--temps expects comma-separated numbers, got {args.temps!r}") from None
+    configs = [{"temperature": t, "top_k": args.top_k, "top_p": args.top_p,
+                "min_p": args.min_p, "seed": args.seed} for t in temps]
+    base = SamplerConfig(temperature=temps[0], top_k=args.top_k, top_p=args.top_p,
+                         min_p=args.min_p, seed=args.seed)
+    with _spill() as spill, Session(
+            model=args.model, prompt=args.prompt, cfg=base, max_tokens=None,
+            n_ctx=2048, n_seq_max=2, spill_dir=spill) as session:
+        session.run(args.tokens)
+        node_id = args.node or session.path()[-1].node_id
+        result = compare_samplers(session, node_id, configs, depth=args.depth)
+    if args.json:
+        print(json.dumps(result.to_dict(), indent=2))
+        return 0
+    print(f"compare {result.node_id} (anchor {result.anchor_token_id} "
+          f"{result.anchor_text.strip()!r}): {len(result)} samplers · depth {result.depth}")
+    for run in result.runs:
+        text = run.text.replace("\n", "⏎")
+        print(f"  T={run.cfg.get('temperature')}  seed {run.cfg.get('seed', 0)}  "
+              f"mean_logprob {run.mean_logprob:+.3f}  mean_H {run.mean_entropy:.2f} bits  "
+              f"{run.end_reason:<6} {text!r}")
     return 0
 
 

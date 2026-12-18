@@ -10,6 +10,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ### Added
 
+- **Sampler A/B on one KV state** (`compare_samplers`, `rewindllm compare --temps 0,0.8,1.3`):
+  re-anchor at a node, sample `depth` tokens under each sampler configuration with its own
+  seed, and compare native log probabilities and entropy on one scale. Greedy ignores the
+  seed, so two `T=0` runs must produce identical tokens. Fixed `Session.fork(..., cfg=...)`
+  raising `AttributeError` (`_sampler` was looked up on the instance instead of the module).
+
 - **Counterfactual sweep.** `rewindllm sweep --prompt "..." -k 10 --depth 4` forks every one of
   the top-k candidates at a node, continues each for a few tokens, and ranks the branches by mean
   log-probability with their mean entropy — "what if the model had said this instead?". In Python:

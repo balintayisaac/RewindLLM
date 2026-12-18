@@ -18,7 +18,7 @@ from engine.diff import diff_paths, divergence_summary
 from engine.export import read_meta
 from engine.sampler import SamplerConfig
 from rewindllm import (Session, TraceMismatch, UnsupportedTrace, assert_trace,
-                       load_trace, trace)
+                       load_trace, sweep, trace)
 
 DEFAULT_N = 32
 DEFAULT_FORK_N = 8
@@ -65,6 +65,25 @@ def build_parser() -> argparse.ArgumentParser:
     fork.add_argument("--model", type=Path, default=None)
     fork.add_argument("--out", type=Path, default=None)
     fork.set_defaults(func=_fork)
+
+    sweep = sub.add_parser("sweep",
+                            help="fork every top-k candidate at a node and rank what follows")
+    sweep.add_argument("--prompt", required=True)
+    sweep.add_argument("-n", "--tokens", type=int, default=8,
+                       help="tokens to replay before sweeping (default: 8)")
+    sweep.add_argument("--node", default=None,
+                       help="node to sweep from (default: the tip after the replay)")
+    sweep.add_argument("-k", type=int, default=10, help="candidates to fork (default: 10)")
+    sweep.add_argument("--depth", type=int, default=4,
+                       help="continuation steps per candidate (default: 4)")
+    sweep.add_argument("--model", type=Path, default=None)
+    sweep.add_argument("--json", action="store_true")
+    sweep.add_argument("--temperature", type=float, default=0.8)
+    sweep.add_argument("--top-k", type=int, default=40)
+    sweep.add_argument("--top-p", type=float, default=0.95)
+    sweep.add_argument("--min-p", type=float, default=0.05)
+    sweep.add_argument("--seed", type=int, default=0)
+    sweep.set_defaults(func=_sweep)
     return parser
 
 
@@ -153,6 +172,28 @@ def _fork(args: argparse.Namespace) -> int:
                                          for node in [child, *grown]))
     if args.out:
         print(f"wrote {args.out}")
+    return 0
+
+
+def _sweep(args: argparse.Namespace) -> int:
+    cfg = SamplerConfig(temperature=args.temperature, top_k=args.top_k,
+                        top_p=args.top_p, min_p=args.min_p, seed=args.seed)
+    with _spill() as spill, Session(
+            model=args.model, prompt=args.prompt, cfg=cfg, max_tokens=None,
+            n_ctx=2048, n_seq_max=2, spill_dir=spill) as session:
+        session.run(args.tokens)
+        node_id = args.node or session.path()[-1].node_id
+        result = sweep(session, node_id, k=args.k, depth=args.depth)
+    if args.json:
+        print(json.dumps(result.to_dict(), indent=2))
+        return 0
+    print(f"sweep {node_id}: {len(result)} candidates · depth {args.depth} · "
+          f"ranked by mean log-prob of the continuation")
+    for b in result.branches:
+        text = b.text.replace("\n", "⏎")
+        print(f"  rank {b.rank:<2} forced {b.forced_token_id:>6}  "
+              f"mean_logprob {b.mean_logprob:+.3f}  mean_H {b.mean_entropy:.2f} bits  "
+              f"{b.end_reason:<6} {text!r}")
     return 0
 
 

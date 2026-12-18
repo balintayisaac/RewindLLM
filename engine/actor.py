@@ -307,7 +307,8 @@ class SessionCore:
             raise RuntimeError("step() called after max_tokens or end of generation")
         active = self._tree.active()
         if active is None or self._seq is None:
-            raise RuntimeError("step() requires begin()")
+            raise RuntimeError("step() requires a live KV lease on the active node: "
+                               "call resume_to() to restore one")
         result = self._tracer.append(self._seq, active.token_id)
         node = self._tree.add_node(active.node_id, result,
                                    self._kv.snapshot(self._seq).blob_id)
@@ -377,6 +378,33 @@ class SessionCore:
 
     def swap_active(self, node_id: str) -> StateEvent:
         return self.rewind(node_id)
+
+    def release(self, node_id: str) -> StateEvent:
+        """Drop the KV lease that wrote ``node_id``'s snapshot; the node survives.
+
+        Every node keeps a durable blob, so ``resume_to`` and ``fork`` from it still
+        work (they restore the blob into a fresh lease). This exists for sweeps: a
+        counterfactual walk touches many short branches and must not hold a lease per
+        branch. Releasing a lease that is not the node's own, or was already released,
+        is a no-op — enforced by comparing the live epoch with the blob's epoch.
+        """
+        self._require_owner_thread()
+        if self._state == "error":
+            raise RuntimeError("release() is not allowed in state 'error'")
+        node = self._tree.get(node_id)
+        if node.kv_blob_id is None:
+            raise BlobGone(f"node {node_id} has no durable KV snapshot (kv_blob_id is None)")
+        blob = self._kv.get(node.kv_blob_id)
+        if blob is None:
+            raise BlobGone(f"blob {node.kv_blob_id} is gone: cannot release node {node_id}")
+        seq = blob.seq_id
+        if seq in self._pool.live() and self._pool.epoch(seq) == blob.epoch:
+            if self._seq == seq:
+                self._seq = None
+            self._pool.release(seq)
+            if self._state == "running":
+                self._state = "paused"
+        return StateEvent(self._state, self.active_node_id)
 
     def resume_to(self, node_id: str) -> NodeEvent:
         """Time travel: put ``node_id``'s cells back and replay exactly one step.

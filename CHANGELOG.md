@@ -8,7 +8,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **Counterfactual sweep.** `rewindllm sweep --prompt "..." -k 10 --depth 4` forks every one of
+  the top-k candidates at a node, continues each for a few tokens, and ranks the branches by mean
+  log-probability with their mean entropy — "what if the model had said this instead?". In Python:
+  `sweep(session, node_id, k=10, depth=4)`. Branches release their KV lease as they finish, so ten
+  candidates need two sequence slots, not eleven.
+- `Session.release(node_id)` and `SessionCore.release(node_id)`: drop the KV lease holding a node's
+  branch while keeping the node itself resumable from its snapshot.
 
 ## [0.1.0] — 2026-12-18
 

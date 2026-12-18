@@ -28,8 +28,10 @@ from engine.llama_bindings import Model, load_libraries
 from engine.sampler import SamplerConfig
 from engine.tracer import RngState
 from engine.tree import SessionTree, TokenNode
+from rewindllm.sweep import BranchOutcome, SweepResult, sweep
 
 __all__ = ["Session", "Trace", "TraceAssertion", "TraceMismatch", "UnsupportedTrace",
+           "sweep", "SweepResult", "BranchOutcome",
            "trace", "assert_trace", "load_trace", "default_model_path"]
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -215,6 +217,16 @@ class Session:
         """Time travel: restore ``node_id``'s cells and replay one step from it."""
         self._check("resume_to")
         return self._node(self._core.resume_to(node_id))
+
+    def release(self, node_id: str) -> None:
+        """Drop the KV lease that holds ``node_id``'s branch; the node stays resumable.
+
+        Used between candidates of a sweep so walking many short branches does not
+        need one lease per branch. ``resume_to``/``fork`` restore the node's blob into a
+        fresh lease.
+        """
+        self._check("release")
+        self._core.release(node_id)
 
     # -- inspection ---------------------------------------------------------
     def node(self, node_id: str) -> TokenNode:

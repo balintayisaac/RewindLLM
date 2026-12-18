@@ -46,6 +46,10 @@ Short, user-facing notes live in [`CHANGELOG.md`](CHANGELOG.md) — the same sha
 so it answers "what changed since I last looked" without reading commit titles. Each GitHub release
 copies its version's section verbatim.
 
+**0.2.0** — trace diff and side-by-side branch comparison, read-only trace replay in the UI, a
+counterfactual sweep and sampler A/B (`rewindllm sweep`, `rewindllm compare`), KV accounting in the
+API and the header, and a dependency-free MCP server for agents.
+
 **0.1.0** — first public release: bit-exact rewind to any token, branching forks of a real KV cache,
 per-token logits with entropy, REST + WebSocket control, JSON/SQLite export.
 

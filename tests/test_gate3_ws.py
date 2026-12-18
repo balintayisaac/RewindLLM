@@ -191,8 +191,18 @@ def test_gate3_control_plane(live_server: LiveServer, tmp_path: Path) -> None:
     asyncio.run(_gate(live_server, tmp_path))
 
 
+def _rewind_tree() -> list[str]:
+    root = Path.cwd() / ".rewind"
+    if not root.exists():
+        return []
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+
+
 async def _gate(live: LiveServer, tmp_path: Path) -> None:
     assert httpx.get(live.base_url + "/healthz", timeout=5).json()["ok"] is True
+    # A developer may already have a .rewind/ here from running the server by hand; what
+    # this gate forbids is *the gate's* server writing outside the configured spill dir.
+    rewind_before = _rewind_tree()
     model = live.app.state.model
 
     async with httpx.AsyncClient(base_url=live.base_url, timeout=20.0) as http:
@@ -402,7 +412,7 @@ async def _gate(live: LiveServer, tmp_path: Path) -> None:
 
     # ---- 8. nothing escaped the configured spill dir -----------------------
     assert not list(Path.cwd().glob("*.lz4")), "an .lz4 blob landed in the repo root"
-    assert not (Path.cwd() / ".rewind").exists(), "the server wrote to the default spill dir"
+    assert _rewind_tree() == rewind_before, "the server wrote to the default spill dir .rewind"
     assert not list(Path("/tmp/opencode").glob("gate3-export-*")), "an export escaped"
     print(f"GATE3 8 spill dir: {sorted(p.name for p in Path(live.spill).iterdir())}")
 

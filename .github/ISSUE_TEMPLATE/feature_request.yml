@@ -1,0 +1,27 @@
+name: Feature request
+description: Something RewindLLM should be able to do
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The debugging question, not the UI control — e.g. "I want to know which token made the model go off the rails."
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+      description: Optional. A command, an API, a panel.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - engine (KV cache, sampler, tracer)
+        - library / CLI
+        - server / API
+        - UI
+        - docs
+        - other

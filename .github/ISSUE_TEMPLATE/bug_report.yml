@@ -1,0 +1,41 @@
+name: Bug report
+description: Something behaved differently from what the docs or the UI said
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. The two commands below answer most questions before we have to ask:
+        `make doctor` (what is installed) and the failing test or request with its exact output.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The command or click, what you expected, what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. make demo
+        2. prompt: "Explain KV cache briefly."
+        3. click Play, pause, fork from candidate 3
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      description: File name and size (sha256 if you have it). Never paste a private prompt.
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`make doctor` output"
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Commit or release
+      placeholder: v0.1.0

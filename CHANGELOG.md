@@ -10,6 +10,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ### Added
 
+- **KV accounting in the API and the UI**: `TelemetryEvent` now carries the measured
+  `kv_bytes_per_token`, `kv_total_bytes`, `kv_budget_bytes`, and the last step and last
+  fork/resume wall times; a collapsible **Accounting** strip under the header shows them
+  (`data-testid="kv-toggle"`, `kv-panel`, `kv-bpt`, `kv-total`). `Session.telemetry()`
+  exposes the same frozen record to library users.
+
 - **Sampler A/B on one KV state** (`compare_samplers`, `rewindllm compare --temps 0,0.8,1.3`):
   re-anchor at a node, sample `depth` tokens under each sampler configuration with its own
   seed, and compare native log probabilities and entropy on one scale. Greedy ignores the

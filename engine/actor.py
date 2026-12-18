@@ -72,12 +72,25 @@ class TelemetryEvent:
     kv_disk_bytes: int
     snapshot_count: int
     seq: int = 0
+    # KV accounting: what a token of this model costs, what the cache is allowed to
+    # use, and how long the last step / last fork-or-resume actually took.
+    kv_bytes_per_token: int = 0
+    kv_total_bytes: int = 0
+    kv_budget_bytes: int = 0
+    last_restore_ms: float | None = None
+    last_step_ms: float | None = None
 
     def to_wire(self) -> dict:
         return {"type": "telemetry", "rss_bytes": self.rss_bytes,
                 "kv_live_bytes": self.kv_live_bytes,
                 "kv_disk_bytes": self.kv_disk_bytes,
-                "snapshot_count": self.snapshot_count, "seq": self.seq}
+                "snapshot_count": self.snapshot_count,
+                "kv_bytes_per_token": self.kv_bytes_per_token,
+                "kv_total_bytes": self.kv_total_bytes,
+                "kv_budget_bytes": self.kv_budget_bytes,
+                "last_restore_ms": self.last_restore_ms,
+                "last_step_ms": self.last_step_ms,
+                "seq": self.seq}
 
 
 @dataclass(frozen=True)
@@ -205,6 +218,8 @@ class SessionCore:
         self._max_tokens = cfg.max_tokens
         self._done_reason: str | None = None
         self._seq: int | None = None
+        self._last_restore_ms: float | None = None
+        self._last_step_ms: float | None = None
         self._owns_model = model is None
         self._model = Model(Path(cfg.model_path)) if model is None else model
         self._ctx = Context(self._model, n_ctx=cfg.n_ctx, n_batch=cfg.n_batch,
@@ -309,9 +324,11 @@ class SessionCore:
         if active is None or self._seq is None:
             raise RuntimeError("step() requires a live KV lease on the active node: "
                                "call resume_to() to restore one")
+        t0 = time.perf_counter()
         result = self._tracer.append(self._seq, active.token_id)
         node = self._tree.add_node(active.node_id, result,
                                    self._kv.snapshot(self._seq).blob_id)
+        self._last_step_ms = (time.perf_counter() - t0) * 1e3
         self._tree.set_active(node.node_id)
         self._note_eog(node)
         if self._state in ("running", "paused") and not self.can_step():
@@ -354,6 +371,7 @@ class SessionCore:
         if self._state not in ("running", "paused", "done"):
             raise RuntimeError(f"fork() is not allowed in state {self._state!r}")
         self._tree.get(node_id)                     # unknown node is a KeyError
+        t0 = time.perf_counter()
         fresh = self._pool.acquire()
         try:
             child = fork_branch(self._tree, self._kv, self._tracer, fresh, node_id,
@@ -362,6 +380,7 @@ class SessionCore:
             self._pool.release(fresh)
             raise
         self._seq = fresh
+        self._last_restore_ms = (time.perf_counter() - t0) * 1e3
         self._note_eog(child)
         if self._state == "running" and not self.can_step():
             self.finish("max_tokens")
@@ -424,6 +443,7 @@ class SessionCore:
         self._require_owner_thread()
         if self._state == "error":
             raise RuntimeError("resume_to() is not allowed in state 'error'")
+        t0 = time.perf_counter()
         node = self._tree.get(node_id)
         if node.kv_blob_id is None:
             raise BlobGone(f"node {node_id} has no durable KV snapshot (kv_blob_id is None)")
@@ -453,6 +473,7 @@ class SessionCore:
                 self._pool.release(seq)             # only a lease this call took is ours
                 raise
         self._seq = seq
+        self._last_restore_ms = (time.perf_counter() - t0) * 1e3
         self._tree.set_active(node_id)
         child = self._tree.add_node(node_id, result,
                                     self._kv.snapshot(self._seq).blob_id)
@@ -473,7 +494,12 @@ class SessionCore:
         stats = self._kv.stats()
         return TelemetryEvent(rss_bytes=_vm_rss(), kv_live_bytes=stats.live_bytes,
                               kv_disk_bytes=stats.disk_bytes,
-                              snapshot_count=stats.count)
+                              snapshot_count=stats.count,
+                              kv_bytes_per_token=self._kv.bytes_per_token,
+                              kv_total_bytes=self._kv.telemetry().kv_bytes_total,
+                              kv_budget_bytes=self._kv.budget_bytes,
+                              last_restore_ms=self._last_restore_ms,
+                              last_step_ms=self._last_step_ms)
 
     def _meta(self) -> dict[str, str]:
         """What a trace must carry to be verifiable: model identity and geometry."""

@@ -220,6 +220,11 @@ class Session:
         self._check("resume_to")
         return self._node(self._core.resume_to(node_id))
 
+    def telemetry(self):
+        """Frozen KV accounting for this session: bytes/token, budget, last timings."""
+        self._check("telemetry")
+        return self._core.telemetry()
+
     def release(self, node_id: str) -> None:
         """Drop the KV lease that holds ``node_id``'s branch; the node stays resumable.
 

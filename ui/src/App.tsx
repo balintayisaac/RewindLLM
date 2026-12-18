@@ -1,6 +1,7 @@
 import { BranchGraph } from "./components/BranchGraph";
 import { Controls } from "./components/Controls";
 import { Inspector } from "./components/Inspector";
+import KvPanel from "./components/KvPanel";
 import { NewSession } from "./components/NewSession";
 import { Notices } from "./components/Notices";
 import { TokenStream } from "./components/TokenStream";
@@ -14,6 +15,7 @@ export default function App() {
   return (
     <div className="flex h-full flex-col bg-stone-950 text-stone-100">
       <TopBar />
+      {session && <KvPanel />}
       <Notices />
       {!open ? (
         <NewSession />

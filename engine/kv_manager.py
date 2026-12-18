@@ -316,6 +316,16 @@ class KVManager:
         """The last decoded row (a copy); the tracer uses this, not the context."""
         return self._ctx.last_logits()
 
+    @property
+    def bytes_per_token(self) -> int:
+        """The bytes-per-token figure this manager budgets with (measured or predicted)."""
+        return self._bpt_value
+
+    @property
+    def budget_bytes(self) -> int:
+        """The in-memory snapshot budget every store operation is enforced against."""
+        return self._budget
+
     def telemetry(self) -> ContextTelemetry:
         """Frozen scalars about the context; there is no live object to mutate.
 

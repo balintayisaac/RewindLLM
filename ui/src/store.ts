@@ -445,6 +445,11 @@ export const useStore = create<State>()((set, get) => ({
           kv_live_bytes: t.kv_live_bytes,
           kv_disk_bytes: t.kv_disk_bytes,
           snapshot_count: t.snapshot_count,
+          kv_bytes_per_token: t.kv_bytes_per_token,
+          kv_total_bytes: t.kv_total_bytes,
+          kv_budget_bytes: t.kv_budget_bytes,
+          last_restore_ms: t.last_restore_ms,
+          last_step_ms: t.last_step_ms,
         };
         break;
       }

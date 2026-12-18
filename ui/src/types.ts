@@ -68,6 +68,11 @@ export interface Telemetry {
   kv_live_bytes: number;
   kv_disk_bytes: number;
   snapshot_count: number;
+  kv_bytes_per_token?: number;
+  kv_total_bytes?: number;
+  kv_budget_bytes?: number;
+  last_restore_ms?: number | null;
+  last_step_ms?: number | null;
 }
 
 export type EventType =

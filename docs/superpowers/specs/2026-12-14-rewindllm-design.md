@@ -531,7 +531,7 @@ checks free space, and the gate test prints the exact numbers it could not achie
 ### 13.1 Default-suite memory ceiling (measured, not tuned)
 
 `pytest tests/` runs every module in one process, and the modules do not share a model, so the
-measured `Maximum resident set size` of the default suite is **≤ 880,000 kB** (786,092 kB without Gate 3, 834,720–860,400 kB with it across five runs). That number is a
+measured `Maximum resident set size` of the default suite is **≤ 1,020,000 kB** (984,476 kB after the library and CLI modules joined; 786,092 kB before Gate 3 existed, 834,720–860,400 kB with it). That number is a
 property of the process, not a target to tune: one shared 576 MiB model is resident while a module
 runs, and the high-water mark also carries the Python/engine heap left by earlier modules. What
 matters for leaks is the session curve, and it is flat: 20 × (create → step → delete) plateaus at

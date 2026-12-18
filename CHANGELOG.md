@@ -8,25 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
-### Added
+_Nothing yet._
 
-- **Trace diff** — compare two exported traces side by side: the first step where they diverge, the
-  tokens each branch chose, and the logit delta at that step. Works on traces from the same model
-  (prompt or sampler change) or, once a second model is available, across models.
-- **`rewindllm` command** — a console entry point so traces can be produced and asserted without
-  starting the server.
-
-### Fixed
-
-- A session whose client vanished mid-stream could stop answering commands until the server was
-  restarted. Each session now owns a pump that drains its event stream whether or not anyone is
-  watching, so a dead socket costs one dropped stream, not the session.
-- Pausing a running stream could overshoot the whole token budget if a fork arrived at the same
-  moment. A paused session now stays paused until you ask it to continue.
-
-## [0.1.0] — 2026-12-16
-
-First public release. Local-only: no cloud, no GPU, no API key.
+## [0.1.0] — 2026-12-18
 
 ### Added
 
@@ -51,6 +35,28 @@ First public release. Local-only: no cloud, no GPU, no API key.
 - **One-command setup**: `make all` fetches the pinned llama.cpp build, the 644 MiB test model, and
   the UI, then builds everything. `make doctor` reports exactly what is installed.
 
+- **Trace diff** — compare two exported traces side by side: the first step where they diverge, the
+  tokens each branch chose, and the logit delta at that step. Works on traces from the same model
+  (prompt or sampler change) or, once a second model is available, across models.
+- **`rewindllm` command** — a console entry point so traces can be produced and asserted without
+  starting the server.
+
+### Fixed
+
+- A session whose client vanished mid-stream could stop answering commands until the server was
+  restarted. Each session now owns a pump that drains its event stream whether or not anyone is
+  watching, so a dead socket costs one dropped stream, not the session.
+- Pausing a running stream could overshoot the whole token budget if a fork arrived at the same
+  moment. A paused session now stays paused until you ask it to continue.
+
+### Fixed
+
+- A session whose client vanished mid-stream could stop answering commands until the server was
+  restarted. Each session now owns a pump that drains its event stream whether or not anyone is
+  watching, so a dead socket costs one dropped stream, not the session.
+- Pausing a running stream could overshoot the whole token budget if a fork arrived at the same
+  moment. A paused session now stays paused until you ask it to continue.
+
 ### Notes
 
 - The engine pins llama.cpp **b6500**. Newer builds deprecate `llama_decode` in favour of
@@ -59,3 +65,4 @@ First public release. Local-only: no cloud, no GPU, no API key.
   budgets are quoted at raw size.
 - The bundled 0.5B model is a *gate* model, not a good writer. It exists so the gates run in seconds
   on a laptop; `REWINDLLM_MODEL` points the same UI at any GGUF you own.
+

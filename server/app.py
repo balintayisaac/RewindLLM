@@ -55,6 +55,8 @@ from engine.actor import (
     TelemetryEvent,
     TreeEvent,
 )
+from engine.diff import diff_paths
+from engine.export import SCHEMA as TRACE_SCHEMA
 from engine.kv_manager import (
     available_ram_bytes,
     ceiling_bytes,
@@ -121,6 +123,64 @@ class ExportBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     format: Literal["json", "sqlite"]
+
+
+class TraceDiffBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    a: dict
+    b: dict
+    node_a: str | None = None
+    node_b: str | None = None
+
+
+class SessionDiffBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node_a: str
+    node_b: str
+
+
+#: Traces are held in memory only, read-only, and never touch the model.
+MAX_TRACE_BYTES = 8 * 2**20
+MAX_TRACES = 8
+
+
+def _trace_tips(nodes: list[dict]) -> list[str]:
+    parents = {n.get("parent_id") for n in nodes}
+    return [n["node_id"] for n in nodes if n["node_id"] not in parents]
+
+
+def _step_wire(s: Any) -> dict:
+    return {
+        "step_index": s.step_index, "pos_a": s.pos_a, "pos_b": s.pos_b,
+        "token_a": s.token_a, "token_b": s.token_b,
+        "text_a": s.text_a, "text_b": s.text_b,
+        "prob_a": s.prob_a, "prob_b": s.prob_b,
+        "entropy_a": s.entropy_a, "entropy_b": s.entropy_b,
+        "kind": s.kind,
+    }
+
+
+def _diff_wire(result: Any) -> dict:
+    """A ``TraceDiff`` as JSON-native primitives (floats stay floats, no dataclasses).
+
+    ``first_divergence`` is a ``StepDelta`` or ``None``; it is emitted as the same
+    step dict used in ``steps`` (so a client reads one shape, not two).
+    """
+    return {
+        "prefix_len": result.prefix_len,
+        "first_divergence": (None if result.first_divergence is None
+                             else _step_wire(result.first_divergence)),
+        "logit_deltas": {"max": max(result.logit_deltas, default=0.0),
+                         "mean": (sum(result.logit_deltas) / len(result.logit_deltas)
+                                  if result.logit_deltas else 0.0),
+                         "count": len(result.logit_deltas)},
+        "sampler_changed": result.sampler_changed,
+        "rng_diverged_at": result.rng_diverged_at,
+        "meta": dict(result.meta),
+        "steps": [_step_wire(s) for s in result.steps],
+    }
 
 
 @dataclass(frozen=True)
@@ -329,9 +389,16 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        model = await asyncio.to_thread(Model, settings.model_path)
+        # A server with no model still serves imported traces: viewing a trace
+        # someone sent you must not require 644 MiB of weights.
+        try:
+            model: Model | None = await asyncio.to_thread(Model, settings.model_path)
+        except FileNotFoundError:
+            logger.warning("model not found at %s: serving imported traces only",
+                           settings.model_path)
+            model = None
         app.state.model = model
-        app.state.model_desc = model.desc
+        app.state.model_desc = model.desc if model is not None else "no model loaded — trace replay only"
         try:
             yield
         finally:
@@ -344,7 +411,7 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
                 # Closing the shared model under a live actor is a segfault, not an error.
                 logger.error("refusing to close the shared model: %d actor thread(s) "
                              "still alive", len(alive))
-            else:
+            elif model is not None:
                 await asyncio.to_thread(model.close)
                 app.state.model = None
 
@@ -355,6 +422,7 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
     app.state.model = None
     app.state.model_desc = ""
     app.state.session_lock = asyncio.Lock()
+    app.state.traces = {}          # trace_id -> imported payload; read-only, no model
 
     @app.exception_handler(RequestValidationError)
     async def _bad_body(_request: Request, exc: RequestValidationError) -> Response:
@@ -365,6 +433,11 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
     @app.post("/sessions", status_code=201)
     async def create_session(body: CreateSessionBody) -> dict:
         settings = app.state.settings
+        if app.state.model is None:
+            raise HTTPException(
+                status_code=503,
+                detail=f"no model loaded (looked for {settings.model_path}); this server "
+                       f"can only replay imported traces")
         async with app.state.session_lock:
             if len(app.state.sessions) >= settings.max_sessions:
                 raise HTTPException(
@@ -524,10 +597,99 @@ def create_app(model_path: Path | str | None = None, max_sessions: int = 1,
         return {"path": event.path, "format": event.format,
                 "bytes": os.path.getsize(event.path), "rows": event.rows}
 
+    # -- imported traces: read-only, never touch the model -------------------
+    def _validated_trace(payload: Any, name: str) -> dict:
+        if not isinstance(payload, dict) or payload.get("schema") != TRACE_SCHEMA:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{name}: expected schema {TRACE_SCHEMA!r}, "
+                       f"got {payload.get('schema') if isinstance(payload, dict) else type(payload).__name__!r}")
+        nodes = payload.get("nodes")
+        if not isinstance(nodes, list) or not nodes:
+            raise HTTPException(status_code=400, detail=f"{name}: a trace needs at least one node")
+        for node in nodes:
+            if not isinstance(node, dict) or not isinstance(node.get("node_id"), str):
+                raise HTTPException(status_code=400, detail=f"{name}: every node needs a string node_id")
+        return payload
+
+    @app.post("/traces", status_code=201)
+    async def import_trace(request: Request) -> dict:
+        """Hold an exported trace in memory for read-only replay. No model is loaded."""
+        raw = await request.body()
+        if len(raw) > MAX_TRACE_BYTES:
+            raise HTTPException(status_code=413, detail=(
+                f"trace is {len(raw):,} B; the limit is {MAX_TRACE_BYTES:,} B"))
+        try:
+            payload = json.loads(raw)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=f"not JSON: {exc}") from exc
+        _validated_trace(payload, "trace")
+        traces: dict[str, dict] = app.state.traces
+        trace_id = uuid.uuid4().hex[:12]
+        while len(traces) >= MAX_TRACES:
+            traces.pop(next(iter(traces)))
+        created_ms = int(time.time() * 1000)
+        traces[trace_id] = payload
+        nodes = payload["nodes"]
+        return {"trace_id": trace_id, "nodes": len(nodes), "tips": _trace_tips(nodes),
+                "created_ms": created_ms}
+
+    @app.get("/traces")
+    async def list_traces() -> dict:
+        return {"traces": [
+            {"trace_id": tid, "nodes": len(p.get("nodes", [])),
+             "tips": _trace_tips(p.get("nodes", []))}
+            for tid, p in app.state.traces.items()]}
+
+    @app.get("/traces/{trace_id}")
+    async def get_trace(trace_id: str) -> dict:
+        payload = app.state.traces.get(trace_id)
+        if payload is None:
+            raise HTTPException(status_code=404, detail=f"unknown trace {trace_id!r}")
+        return payload
+
+    @app.get("/traces/{trace_id}/tree")
+    async def get_trace_tree(trace_id: str) -> dict:
+        payload = app.state.traces.get(trace_id)
+        if payload is None:
+            raise HTTPException(status_code=404, detail=f"unknown trace {trace_id!r}")
+        return payload
+
+    @app.delete("/traces/{trace_id}", status_code=204)
+    async def delete_trace(trace_id: str) -> Response:
+        app.state.traces.pop(trace_id, None)
+        return Response(status_code=204)
+
+    # -- diff: two branches, pure function over trace payloads ---------------
+    @app.post("/diff")
+    async def diff_traces(body: TraceDiffBody) -> dict:
+        a = _validated_trace(body.a, "a")
+        b = _validated_trace(body.b, "b")
+        try:
+            result = diff_paths(a, b, node_a=body.node_a, node_b=body.node_b)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _diff_wire(result)
+
+    @app.post("/sessions/{session_id}/diff")
+    async def diff_session(session_id: str, body: SessionDiffBody) -> dict:
+        session = _session_or_404(app, session_id)
+        try:
+            event = await _request(session, Command("tree"), _is(TreeEvent))
+        except EngineRequestError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        try:
+            result = diff_paths(event.tree, event.tree,
+                                 node_a=body.node_a, node_b=body.node_b)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _diff_wire(result)
+
     @app.get("/healthz")
     async def healthz() -> dict:
         return {"ok": True, "model_desc": app.state.model_desc,
                 "sessions": len(app.state.sessions),
+                "traces": len(app.state.traces),
                 "ram_available_bytes": available_ram_bytes()}
 
     # -- websocket ----------------------------------------------------------

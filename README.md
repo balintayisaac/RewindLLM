@@ -8,7 +8,10 @@
   <img alt="backend" src="https://img.shields.io/badge/llama.cpp-b6500-8b5cf6?style=flat-square">
   <img alt="gpu" src="https://img.shields.io/badge/GPU-none%20required-0ea5e9?style=flat-square">
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square"></a>
+  <a href="https://balintayisaac.github.io/RewindLLM/"><img alt="site" src="https://img.shields.io/badge/docs-site-34d399?style=flat-square"></a>
 </p>
+
+<p align="center"><a href="https://balintayisaac.github.io/RewindLLM/"><b>Landing page &amp; demo →</b></a></p>
 
 **Pause a local LLM in the middle of a sentence. Read every one of its 151,936 logits. Rewind the
 KV cache instead of re-prompting. Force a token the model would never pick, and keep both branches.**

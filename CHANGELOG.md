@@ -8,7 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **Docs site** at https://balintayisaac.github.io/RewindLLM/ — the demo, screenshots, architecture diagram and gate evidence on one page.
 
 ## [0.2.0] — 2026-12-18
 

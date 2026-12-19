@@ -45,6 +45,7 @@ from pydantic import BaseModel, ConfigDict
 
 from engine.actor import (
     Command,
+    DoneEvent,
     EngineActor,
     ErrorEvent,
     ExportEvent,
@@ -56,6 +57,8 @@ from engine.actor import (
     TreeEvent,
 )
 from engine.diff import diff_paths
+
+AnyEvent = NodeEvent | StateEvent | TreeEvent | TelemetryEvent | ExportEvent | ErrorEvent | DoneEvent
 from engine.export import SCHEMA as TRACE_SCHEMA
 from engine.kv_manager import (
     available_ram_bytes,

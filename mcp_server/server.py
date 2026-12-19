@@ -138,7 +138,7 @@ def tool_trace(args: dict[str, Any]) -> dict[str, Any]:
     out = trace(str(args["prompt"]), n=int(_arg(args, "n", 8)), model=_arg(args, "model"),
                 cfg=cfg, spill_dir=".rewind-mcp")
     nodes = out.path()[1:]
-    lines = [f"step  token                                    prob     entropy  text"]
+    lines = ["step  token                                    prob     entropy  text"]
     for i, node in enumerate(nodes):
         text = node.token_text.replace("\n", "⏎")
         lines.append(f"{i:>4}  {node.token_id:>7} {text!r:<32} {node.prob:8.4f} {node.entropy:7.2f}  ")

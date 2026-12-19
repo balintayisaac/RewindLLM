@@ -85,6 +85,20 @@ per-token logits with entropy, REST + WebSocket control, JSON/SQLite export.
 
 ## Quickstart
 
+**From PyPI** (distribution name `rewindllm-cli`; the import name and command are still
+`rewindllm` — PyPI reserves `rewindllm` as too close to an existing `rewind-llm` package):
+
+```bash
+pip install rewindllm-cli        # library + `rewindllm` command + engine + MCP server
+bash scripts/fetch_llama.sh      # pinned llama.cpp b6500 runtime (headers + libs)
+bash scripts/fetch_model.sh      # 644 MB Qwen2.5-0.5B-Instruct test GGUF
+rewindllm run --prompt "A key-value cache is" --tokens 8 --greedy
+```
+
+The wheel ships pure Python; the native runtime and the GGUF are separate pinned downloads.
+
+**From source:**
+
 ```bash
 git clone https://github.com/balintayisaac/RewindLLM
 cd RewindLLM

@@ -11,6 +11,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 ### Added
 
 - **Docs site** at https://balintayisaac.github.io/RewindLLM/ — the demo, screenshots, architecture diagram and gate evidence on one page.
+- **Published to PyPI** as [`rewindllm-cli`](https://pypi.org/project/rewindllm-cli/) 0.2.0 (`pip install rewindllm-cli`; import name and command stay `rewindllm`). The name `rewindllm` was rejected as too similar to the existing `rewind-llm` package; the wheel also now includes `mcp_server`, and the sdist no longer drags in `.venv`.
 - **Keyboard shortcuts:** Space plays/pauses the stream; ArrowLeft/ArrowRight walks the active branch and selects each token for the inspector (read-only traces support the arrows too).
 - **Reload keeps your session:** reopening the page adopts the session the server still holds — same tokens, same cursor, stream reattached — instead of stranding it.
 - **Long generations follow the newest token** (the stream scrolls to the tail), and the layout stacks into one column below 1024 px so the inspector is reachable on narrow screens.

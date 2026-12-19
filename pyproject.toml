@@ -3,8 +3,8 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "rewindllm"
-version = "0.1.0"
+name = "rewindllm-cli"
+version = "0.2.0"
 description = "Local-first deterministic LLM time-travel debugger with KV-cache forking"
 readme = "README.md"
 license = "MIT"
@@ -27,11 +27,26 @@ server = [
 rewindllm = "rewindllm.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["rewindllm", "engine"]
+packages = ["rewindllm", "engine", "mcp_server"]
+
+[tool.hatch.build.targets.sdist]
+# The repo root holds a .venv, the pinned llama.cpp build, the test model and the
+# built UI — none of that belongs in a source distribution (uv refuses to build one
+# that contains a virtualenv). The sdist is the Python packages plus the docs.
+include = [
+    "/rewindllm",
+    "/engine",
+    "/mcp_server",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
 
 [tool.uv]
-# The project is not a distributable package; uv must not try to build/install it.
-# Dependencies live in requirements.txt (single source of truth for `uv pip install -r`).
+# uv resolves the dev environment from requirements.txt, not from this project.
+# Packaging metadata above is for PyPI (hatchling); `uv pip install -r requirements.txt`
+# stays the single source of truth for contributors.
 package = false
 
 [tool.pytest.ini_options]

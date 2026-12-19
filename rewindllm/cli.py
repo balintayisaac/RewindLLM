@@ -8,6 +8,7 @@ exactly like the console script.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import tempfile
@@ -103,7 +104,87 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("--min-p", type=float, default=0.05)
     compare.add_argument("--seed", type=int, default=0)
     compare.set_defaults(func=_compare)
+
+    setup = sub.add_parser("setup", help="download the pinned llama.cpp runtime and test model")
+    setup.add_argument("--lib-only", action="store_true", help="only the runtime, no model")
+    setup.add_argument("--model-only", action="store_true", help="only the model, no runtime")
+    setup.add_argument("--dir", type=Path, default=None,
+                       help="install directory (default: ~/.rewindllm)")
+    setup.set_defaults(func=_setup)
     return parser
+
+
+SETUP_ZIP_URL = "https://github.com/ggml-org/llama.cpp/releases/download/b6500/llama-b6500-bin-ubuntu-x64.zip"
+SETUP_ZIP_SHA = "716803084e565fe779bc2d01ea576c418be141f8fabac97509bc6d7c3cd786b2"
+SETUP_MODEL_URL = ("https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/"
+                   "qwen2.5-0.5b-instruct-q8_0.gguf")
+SETUP_MODEL_SHA = "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+SETUP_MODEL_NAME = "qwen2.5-0.5b-instruct-q8_0.gguf"
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _download(url: str, dest: Path, sha: str, label: str) -> None:
+    import urllib.request
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    print(f"downloading {label}: {url}")
+    with urllib.request.urlopen(url, timeout=60) as resp, open(part, "wb") as out:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        next_print = 0.0
+        while True:
+            chunk = resp.read(1 << 20)
+            if not chunk:
+                break
+            out.write(chunk)
+            done += len(chunk)
+            if total and done / total >= next_print:
+                print(f"  {label}: {done * 100 // total}%")
+                next_print += 0.1
+    got = _sha256(part)
+    if got != sha:
+        part.unlink(missing_ok=True)
+        raise RuntimeError(f"{label}: sha256 mismatch\n  expected {sha}\n  got      {got}")
+    part.replace(dest)
+
+
+def _setup(args: argparse.Namespace) -> int:
+    import os
+    import zipfile
+
+    base = args.dir or Path(os.environ.get("REWINDLLM_HOME", Path.home() / ".rewindllm"))
+    lib_dir = base / "llama-b6500" / "lib"
+    have_lib = (lib_dir / "libllama.so").exists()
+    if not args.model_only:
+        if have_lib:
+            print(f"runtime already present: {lib_dir}")
+        else:
+            zpath = base / "downloads" / "llama-b6500-bin-ubuntu-x64.zip"
+            if not zpath.exists() or _sha256(zpath) != SETUP_ZIP_SHA:
+                _download(SETUP_ZIP_URL, zpath, SETUP_ZIP_SHA, "llama.cpp b6500")
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(zpath) as zf:
+                for name in zf.namelist():
+                    if name.endswith(".so") and "/bin/" in name:
+                        (lib_dir / Path(name).name).write_bytes(zf.read(name))
+            print(f"runtime: {lib_dir} ({len(list(lib_dir.glob('*.so')))} libraries)")
+    if not args.lib_only:
+        model = base / "models" / SETUP_MODEL_NAME
+        if model.exists() and _sha256(model) == SETUP_MODEL_SHA:
+            print(f"model already present: {model}")
+        else:
+            _download(SETUP_MODEL_URL, model, SETUP_MODEL_SHA, "Qwen2.5-0.5B-Instruct q8_0")
+            print(f"model: {model} ({model.stat().st_size} B)")
+    print(f"ready · install dir {base}")
+    return 0
 
 
 def _spill() -> tempfile.TemporaryDirectory:

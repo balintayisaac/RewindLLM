@@ -10,6 +10,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ### Added
 
+- **`rewindllm setup`** — `pip install rewindllm-cli` is now a complete install: one command fetches the sha256-pinned llama.cpp b6500 runtime and the 644 MiB test GGUF into `~/.rewindllm` (`REWINDLLM_HOME` to move it), and the library finds them without any environment variables. `--lib-only` / `--model-only` skip half.
+- **Assert traces in pytest** — installing `rewindllm-cli` registers a `rewindllm` fixture that is the package itself (`assert_trace`, `load_trace`, `Session`, `trace`, `sweep`), so a drift test is three lines.
+- **Assert traces in GitHub Actions** — a composite `action.yml` (`uses: balintayisaac/RewindLLM@v0.2.0`, `traces:` input) fetches the pinned runtime/test model when no `model:` is given and fails the job with a per-file `::error` when a token changes or a trace cannot be faithfully replayed.
+- **`examples/hello.trace.json`** plus a short README, and a **“Work with me”** section on the landing page and README for fixed-scope LLM debugging / integration work.
 - **Docs site** at https://balintayisaac.github.io/RewindLLM/ — the demo, screenshots, architecture diagram and gate evidence on one page.
 - **Published to PyPI** as [`rewindllm-cli`](https://pypi.org/project/rewindllm-cli/) 0.2.0 (`pip install rewindllm-cli`; import name and command stay `rewindllm`). The name `rewindllm` was rejected as too similar to the existing `rewind-llm` package; the wheel also now includes `mcp_server`, and the sdist no longer drags in `.venv`.
 - **Keyboard shortcuts:** Space plays/pauses the stream; ArrowLeft/ArrowRight walks the active branch and selects each token for the inspector (read-only traces support the arrows too).

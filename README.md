@@ -90,12 +90,13 @@ per-token logits with entropy, REST + WebSocket control, JSON/SQLite export.
 
 ```bash
 pip install rewindllm-cli        # library + `rewindllm` command + engine + MCP server
-bash scripts/fetch_llama.sh      # pinned llama.cpp b6500 runtime (headers + libs)
-bash scripts/fetch_model.sh      # 644 MB Qwen2.5-0.5B-Instruct test GGUF
-rewindllm run --prompt "A key-value cache is" --tokens 8 --greedy
+rewindllm setup                  # pinned llama.cpp b6500 runtime + 644 MiB test GGUF → ~/.rewindllm
+rewindllm run --prompt "A key-value cache is" --tokens 8 --temperature 0
 ```
 
-The wheel ships pure Python; the native runtime and the GGUF are separate pinned downloads.
+The wheel is pure Python; `rewindllm setup` downloads the pinned native runtime and GGUF into
+`~/.rewindllm` (override with `REWINDLLM_HOME`). Nothing else is configured, and
+`REWINDLLM_MODEL` / `REWINDLLM_LIB` still point at your own files when set.
 
 **From source:**
 
@@ -159,6 +160,24 @@ logit |delta|: max 9.79744 at step 5, mean 2.20652
 ```
 
 ## Assert a trace in CI
+
+**pytest plugin** — the `rewindllm` fixture is the package itself:
+
+```python
+def test_generation_did_not_drift(rewindllm):
+    result = rewindllm.assert_trace("examples/hello.trace.json")
+    assert result.ok, result.mismatch
+```
+
+**GitHub Action** — replay one or more saved traces and fail the job on any changed token:
+
+```yaml
+- uses: balintayisaac/RewindLLM@v0.2.0
+  with:
+    traces: traces/greeting.json traces/refusal.sqlite
+```
+
+Empty `model:` uses the pinned test GGUF; pass `model: path/to/your.gguf` for your own model.
 
 A trace is a recording of what the model actually did: prompt, sampler config,
 and per-step token, probability, entropy, candidate list and RNG state. Replaying
@@ -285,6 +304,14 @@ Good first issues are labelled. The honest gaps:
   gate, not just a formula.
 - **Recorded traces as fixtures.** The SQLite export is queryable; a trace corpus would make
   regressions testable without a model.
+
+## Work with me
+
+Need this applied to your model? I take small, fixed-scope engagements: an **LLM output audit** (why
+your generations drift, with a trace and a deterministic test that proves it), a **KV-cache / runtime
+integration** of RewindLLM into your stack, or a custom fork of the console. Open a
+[GitHub Discussion](https://github.com/balintayisaac/RewindLLM/discussions) or an issue with the
+`consulting` label and I'll reply with scope and price. Example traces live in [`examples/`](examples/).
 
 ## Contributing
 

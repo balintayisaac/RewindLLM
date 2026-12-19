@@ -1,0 +1,50 @@
+name: "RewindLLM assert-trace"
+description: "Replay saved RewindLLM traces in CI and fail if any token changed."
+branding:
+  icon: "rewind"
+  color: "green"
+inputs:
+  traces:
+    description: "Space-separated trace files (.json or .sqlite) to replay and assert"
+    required: true
+  model:
+    description: "Path to a GGUF model. Empty uses the pinned 644 MiB Qwen2.5-0.5B test model (downloaded with the runtime)."
+    required: false
+    default: ""
+  version:
+    description: "rewindllm-cli version to install from PyPI"
+    required: false
+    default: "0.2.0"
+runs:
+  using: "composite"
+  steps:
+    - name: Fetch pinned llama.cpp runtime
+      shell: bash
+      run: bash "${{ github.action_path }}/scripts/fetch_llama.sh"
+    - name: Fetch pinned test model (when no model is given)
+      if: inputs.model == ''
+      shell: bash
+      run: bash "${{ github.action_path }}/scripts/fetch_model.sh"
+    - name: Install rewindllm-cli and replay traces
+      shell: bash
+      env:
+        REWINDLLM_MODEL: ${{ inputs.model != '' && inputs.model || format('{0}/.models/qwen2.5-0.5b-instruct-q8_0.gguf', github.action_path) }}
+        REWINDLLM_LIB: ${{ github.action_path }}/third_party/llama-b6500/lib
+        TRACES: ${{ inputs.traces }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -uo pipefail
+        python -m pip install --quiet "rewindllm-cli==${VERSION}"
+        status=0
+        for t in $TRACES; do
+          echo "::group::rewindllm assert $t"
+          rewindllm assert "$t"
+          rc=$?
+          echo "::endgroup::"
+          case $rc in
+            0) ;;
+            2) echo "::error title=rewindllm::$t cannot be faithfully replayed (exit 2)"; status=2 ;;
+            *) echo "::error title=rewindllm::$t diverged (exit $rc)"; [ $status -eq 0 ] && status=$rc ;;
+          esac
+        done
+        exit $status

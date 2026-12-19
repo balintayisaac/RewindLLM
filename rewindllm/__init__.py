@@ -68,13 +68,37 @@ class TraceAssertion:
     mismatch: str
 
 
+HOME_DIR = Path(os.environ.get("REWINDLLM_HOME", Path.home() / ".rewindllm"))
+HOME_LIB = HOME_DIR / "llama-b6500" / "lib"
+HOME_MODEL = HOME_DIR / "models" / "qwen2.5-0.5b-instruct-q8_0.gguf"
+
+
 def default_model_path() -> Path:
-    """``REWINDLLM_MODEL`` or the repo-local gate model."""
-    return Path(os.environ.get("REWINDLLM_MODEL", DEFAULT_MODEL))
+    """``REWINDLLM_MODEL``, the repo-local gate model, or ``rewindllm setup``'s copy."""
+    env = os.environ.get("REWINDLLM_MODEL")
+    if env:
+        return Path(env)
+    if DEFAULT_MODEL.exists():
+        return DEFAULT_MODEL
+    if HOME_MODEL.exists():
+        return HOME_MODEL
+    return DEFAULT_MODEL
+
+
+def _lib_dir() -> Path:
+    """``REWINDLLM_LIB``, the repo-local runtime, or ``rewindllm setup``'s copy."""
+    env = os.environ.get("REWINDLLM_LIB")
+    if env:
+        return Path(env)
+    if (LIB_DIR / "libllama.so").exists():
+        return LIB_DIR
+    if (HOME_LIB / "libllama.so").exists():
+        return HOME_LIB
+    return LIB_DIR
 
 
 def _ensure_libraries() -> None:
-    load_libraries(Path(os.environ.get("REWINDLLM_LIB", LIB_DIR)))
+    load_libraries(_lib_dir())
 
 
 def _resolve_model(model: str | Path | Model | None) -> tuple[Model, bool]:

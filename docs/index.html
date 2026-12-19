@@ -74,7 +74,7 @@
     <div class="card"><h3>Real KV forks</h3><p>Forcing a token copies the KV cache in 0.026 ms, decodes the forced token, and resumes. The parent branch stays byte-identical.</p></div>
     <div class="card"><h3>Branch graph &amp; diff</h3><p>A lane-per-branch DAG, instant switching, and a side-by-side diff of two branches down to logit deltas and RNG divergence.</p></div>
     <div class="card"><h3>Trace files</h3><p>Export JSON or SQLite, assert a trace in CI (<code>rewindllm assert</code>), compare two traces, or open someone else's trace read-only with no model.</p></div>
-    <div class="card"><h3>Library, CLI, MCP</h3><p><code>pip install</code>, a <code>rewindllm</code> command (<code>run</code>, <code>diff</code>, <code>assert</code>, <code>fork</code>, <code>sweep</code>, <code>compare</code>), and a dependency-free MCP server for agents.</p></div>
+    <div class="card"><h3>Library, CLI, MCP</h3><p><code>pip install rewindllm-cli</code>, a <code>rewindllm</code> command (<code>run</code>, <code>diff</code>, <code>assert</code>, <code>fork</code>, <code>sweep</code>, <code>compare</code>), and a dependency-free MCP server for agents.</p></div>
   </div>
 </section>
 
@@ -91,9 +91,9 @@
 <section class="wrap">
   <h2>Try it in two minutes</h2>
   <p class="sub">One 644 MiB GGUF and one 12 MB llama.cpp bundle, pinned by sha256.</p>
-<pre><span class="c"># easiest: install the package and fetch the pinned runtime + model</span>
+<pre><span class="c"># easiest: install the package, then fetch the pinned runtime + model</span>
 pip install rewindllm-cli
-bash scripts/fetch_llama.sh &amp;&amp; bash scripts/fetch_model.sh   <span class="c"># or: make llama model</span>
+rewindllm setup     <span class="c"># ~/.rewindllm · llama.cpp b6500 + 644 MiB Qwen2.5-0.5B (sha256-pinned)</span>
 rewindllm run --prompt "A list of three fruits is:" -n 8 --out trace.json
 
 <span class="c"># from source (Python 3.14, uv, node 22, gcc) — also runs the UI</span>
@@ -107,6 +107,17 @@ rewindllm assert trace.json        <span class="c"># exit 0 identical, 1 diverge
 rewindllm sweep --prompt "A list of three fruits is:" -k 4 --depth 2
 rewindllm compare --prompt "A list of three fruits is:" -n 4 --temps 0,0.8,1.3 --depth 4
 </pre>
+</section>
+
+<section class="wrap" id="services">
+  <h2>Work with me</h2>
+  <p class="sub">Small, fixed-scope engagements — trace included, numbers measured on your model.</p>
+  <div class="grid">
+    <div class="card"><h3>LLM output audit</h3><p>Find why your generations drift and get a deterministic replay test that locks the fix in.</p></div>
+    <div class="card"><h3>Runtime integration</h3><p>Wire RewindLLM's KV snapshots, forks or assert-in-CI into your own inference stack.</p></div>
+    <div class="card"><h3>Custom console / fork</h3><p>Private model support, UI changes, or a feature you need in the debugger.</p></div>
+  </div>
+  <p class="sub" style="margin-top:18px">Open a <a href="https://github.com/balintayisaac/RewindLLM/discussions">GitHub Discussion</a> or an issue labelled <code>consulting</code>.</p>
 </section>
 
 <section class="wrap">

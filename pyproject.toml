@@ -26,6 +26,9 @@ server = [
 [project.scripts]
 rewindllm = "rewindllm.cli:main"
 
+[project.entry-points.pytest11]
+rewindllm = "rewindllm.pytest_plugin"
+
 [tool.hatch.build.targets.wheel]
 packages = ["rewindllm", "engine", "mcp_server"]
 

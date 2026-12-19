@@ -1,0 +1,482 @@
+{
+  "schema": "rewindllm.trace/1",
+  "meta": {
+    "model_desc": "qwen2 1B Q8_0",
+    "fingerprint": "6316b25836f501a1",
+    "n_ctx": "2048",
+    "n_seq_max": "4"
+  },
+  "session_id": "session-19ab6ed6",
+  "prompt_tokens": [
+    32,
+    1376,
+    19083,
+    6500,
+    374
+  ],
+  "nodes": [
+    {
+      "node_id": "n0001",
+      "parent_id": null,
+      "step_index": 0,
+      "pos": 5,
+      "token_id": 264,
+      "token_text": " a",
+      "token_bytes": "IGE=",
+      "logit": 21.46290397644043,
+      "prob": 0.4967962698303296,
+      "logprob": -0.6995752567841126,
+      "candidates": [
+        {
+          "token_id": 264,
+          "text": " a",
+          "logit": 21.46290397644043,
+          "prob": 0.4967962698303296,
+          "logprob": -0.6995752567841126,
+          "rank": 0
+        },
+        {
+          "token_id": 11537,
+          "text": " implemented",
+          "logit": 19.7562255859375,
+          "prob": 0.09015240541851663,
+          "logprob": -2.406253647287042,
+          "rank": 1
+        },
+        {
+          "token_id": 1483,
+          "text": " used",
+          "logit": 19.349468231201172,
+          "prob": 0.06002398767799477,
+          "logprob": -2.8130110020233703,
+          "rank": 2
+        },
+        {
+          "token_id": 6188,
+          "text": " designed",
+          "logit": 19.206809997558594,
+          "prob": 0.052043819338673136,
+          "logprob": -2.9556692356659484,
+          "rank": 3
+        },
+        {
+          "token_id": 458,
+          "text": " an",
+          "logit": 19.154632568359375,
+          "prob": 0.04939793462537783,
+          "logprob": -3.007846664865167,
+          "rank": 4
+        },
+        {
+          "token_id": 1660,
+          "text": " being",
+          "logit": 18.598106384277344,
+          "prob": 0.028314737534451025,
+          "logprob": -3.5643728489471984,
+          "rank": 5
+        },
+        {
+          "token_id": 27572,
+          "text": " storing",
+          "logit": 18.417699813842773,
+          "prob": 0.023640843184393676,
+          "logprob": -3.7447794193817687,
+          "rank": 6
+        },
+        {
+          "token_id": 15251,
+          "text": " represented",
+          "logit": 18.029245376586914,
+          "prob": 0.016030953103573897,
+          "logprob": -4.133233856637628,
+          "rank": 7
+        },
+        {
+          "token_id": 9768,
+          "text": " stored",
+          "logit": 17.933303833007812,
+          "prob": 0.0145643953954253,
+          "logprob": -4.22917540021673,
+          "rank": 8
+        },
+        {
+          "token_id": 311,
+          "text": " to",
+          "logit": 17.894550323486328,
+          "prob": 0.01401077069581642,
+          "logprob": -4.267928909738214,
+          "rank": 9
+        }
+      ],
+      "entropy": 3.5404289028299125,
+      "rng_state": {
+        "bit_generator": "PCG64",
+        "state": 80186449399738619878794082838194943960,
+        "inc": 87136372517582989555478159403783844777,
+        "has_uint32": 0,
+        "uinteger": 0
+      },
+      "cfg": {
+        "temperature": 0.0,
+        "top_k": 40,
+        "top_p": 0.95,
+        "min_p": 0.05,
+        "seed": 0
+      },
+      "kv_blob_id": "0.0.r1:4",
+      "created_ms": 1797682698546.834,
+      "forced_token_id": null
+    },
+    {
+      "node_id": "n0002",
+      "parent_id": "n0001",
+      "step_index": 1,
+      "pos": 6,
+      "token_id": 821,
+      "token_text": " data",
+      "token_bytes": "IGRhdGE=",
+      "logit": 20.174701690673828,
+      "prob": 0.634588656106743,
+      "logprob": -0.454778275651901,
+      "candidates": [
+        {
+          "token_id": 821,
+          "text": " data",
+          "logit": 20.174701690673828,
+          "prob": 0.634588656106743,
+          "logprob": -0.454778275651901,
+          "rank": 0
+        },
+        {
+          "token_id": 4625,
+          "text": " database",
+          "logit": 17.562347412109375,
+          "prob": 0.046554456027802414,
+          "logprob": -3.067132554216354,
+          "rank": 1
+        },
+        {
+          "token_id": 943,
+          "text": " type",
+          "logit": 17.298208236694336,
+          "prob": 0.035747614847102836,
+          "logprob": -3.331271729631393,
+          "rank": 2
+        },
+        {
+          "token_id": 4285,
+          "text": " simple",
+          "logit": 16.859760284423828,
+          "prob": 0.023058526103543375,
+          "logprob": -3.769719681901901,
+          "rank": 3
+        },
+        {
+          "token_id": 4938,
+          "text": " memory",
+          "logit": 16.691139221191406,
+          "prob": 0.019480511076843305,
+          "logprob": -3.938340745134323,
+          "rank": 4
+        },
+        {
+          "token_id": 5819,
+          "text": " storage",
+          "logit": 16.67285919189453,
+          "prob": 0.019127641819979526,
+          "logprob": -3.956620774431198,
+          "rank": 5
+        },
+        {
+          "token_id": 3162,
+          "text": " software",
+          "logit": 16.347200393676758,
+          "prob": 0.013811142671645288,
+          "logprob": -4.282279572648972,
+          "rank": 6
+        },
+        {
+          "token_id": 4426,
+          "text": " collection",
+          "logit": 16.08586883544922,
+          "prob": 0.010634932993898276,
+          "logprob": -4.54361113087651,
+          "rank": 7
+        },
+        {
+          "token_id": 1849,
+          "text": " system",
+          "logit": 15.929945945739746,
+          "prob": 0.009099516301203132,
+          "logprob": -4.699534020585983,
+          "rank": 8
+        },
+        {
+          "token_id": 1376,
+          "text": " key",
+          "logit": 15.770003318786621,
+          "prob": 0.007754541187559651,
+          "logprob": -4.8594766475391085,
+          "rank": 9
+        }
+      ],
+      "entropy": 3.1932177515245703,
+      "rng_state": {
+        "bit_generator": "PCG64",
+        "state": 143609658456486183636066271097634410721,
+        "inc": 87136372517582989555478159403783844777,
+        "has_uint32": 0,
+        "uinteger": 0
+      },
+      "cfg": {
+        "temperature": 0.0,
+        "top_k": 40,
+        "top_p": 0.95,
+        "min_p": 0.05,
+        "seed": 0
+      },
+      "kv_blob_id": "0.0.r2:5",
+      "created_ms": 1797682698598.8113,
+      "forced_token_id": null
+    },
+    {
+      "node_id": "n0003",
+      "parent_id": "n0002",
+      "step_index": 2,
+      "pos": 7,
+      "token_id": 5944,
+      "token_text": " structure",
+      "token_bytes": "IHN0cnVjdHVyZQ==",
+      "logit": 24.44943618774414,
+      "prob": 0.9735977382668558,
+      "logprob": -0.026757060373498426,
+      "candidates": [
+        {
+          "token_id": 5944,
+          "text": " structure",
+          "logit": 24.44943618774414,
+          "prob": 0.9735977382668558,
+          "logprob": -0.026757060373498426,
+          "rank": 0
+        },
+        {
+          "token_id": 5819,
+          "text": " storage",
+          "logit": 20.156129837036133,
+          "prob": 0.013299040209183056,
+          "logprob": -4.320063411081506,
+          "rank": 1
+        },
+        {
+          "token_id": 3553,
+          "text": " store",
+          "logit": 19.326339721679688,
+          "prob": 0.005800254248524959,
+          "logprob": -5.149853526437951,
+          "rank": 2
+        },
+        {
+          "token_id": 943,
+          "text": " type",
+          "logit": 17.990325927734375,
+          "prob": 0.0015248376701630117,
+          "logprob": -6.485867320383265,
+          "rank": 3
+        },
+        {
+          "token_id": 7837,
+          "text": "structure",
+          "logit": 17.59130859375,
+          "prob": 0.0010231341626075357,
+          "logprob": -6.884884654367639,
+          "rank": 4
+        },
+        {
+          "token_id": 12,
+          "text": "-",
+          "logit": 16.819652557373047,
+          "prob": 0.00047294063216426634,
+          "logprob": -7.656540690744592,
+          "rank": 5
+        },
+        {
+          "token_id": 1614,
+          "text": " model",
+          "logit": 16.641712188720703,
+          "prob": 0.00039584768307689665,
+          "logprob": -7.834481059396936,
+          "rank": 6
+        },
+        {
+          "token_id": 1633,
+          "text": " object",
+          "logit": 16.623600006103516,
+          "prob": 0.00038874255646380773,
+          "logprob": -7.852593242014123,
+          "rank": 7
+        },
+        {
+          "token_id": 14389,
+          "text": " structures",
+          "logit": 16.43962287902832,
+          "prob": 0.00032341624858428736,
+          "logprob": -8.036570369089318,
+          "rank": 8
+        },
+        {
+          "token_id": 2036,
+          "text": " struct",
+          "logit": 16.340675354003906,
+          "prob": 0.00029294728080963184,
+          "logprob": -8.135517894113732,
+          "rank": 9
+        }
+      ],
+      "entropy": 0.25204792982386437,
+      "rng_state": {
+        "bit_generator": "PCG64",
+        "state": 18792671013009471063546316241193924174,
+        "inc": 87136372517582989555478159403783844777,
+        "has_uint32": 0,
+        "uinteger": 0
+      },
+      "cfg": {
+        "temperature": 0.0,
+        "top_k": 40,
+        "top_p": 0.95,
+        "min_p": 0.05,
+        "seed": 0
+      },
+      "kv_blob_id": "0.0.r3:6",
+      "created_ms": 1797682698651.426,
+      "forced_token_id": null
+    },
+    {
+      "node_id": "n0004",
+      "parent_id": "n0003",
+      "step_index": 3,
+      "pos": 8,
+      "token_id": 429,
+      "token_text": " that",
+      "token_bytes": "IHRoYXQ=",
+      "logit": 23.962459564208984,
+      "prob": 0.7019503326294277,
+      "logprob": -0.3538926286994444,
+      "candidates": [
+        {
+          "token_id": 429,
+          "text": " that",
+          "logit": 23.962459564208984,
+          "prob": 0.7019503326294277,
+          "logprob": -0.3538926286994444,
+          "rank": 0
+        },
+        {
+          "token_id": 1483,
+          "text": " used",
+          "logit": 22.236072540283203,
+          "prob": 0.12489528002143627,
+          "logprob": -2.080279652625226,
+          "rank": 1
+        },
+        {
+          "token_id": 1380,
+          "text": " where",
+          "logit": 21.77842140197754,
+          "prob": 0.07902975981510472,
+          "logprob": -2.5379307909308895,
+          "rank": 2
+        },
+        {
+          "token_id": 6188,
+          "text": " designed",
+          "logit": 20.312623977661133,
+          "prob": 0.018247481376450256,
+          "logprob": -4.003728215247296,
+          "rank": 3
+        },
+        {
+          "token_id": 369,
+          "text": " for",
+          "logit": 20.260677337646484,
+          "prob": 0.017323785190103767,
+          "logprob": -4.055674855261945,
+          "rank": 4
+        },
+        {
+          "token_id": 304,
+          "text": " in",
+          "logit": 20.10356330871582,
+          "prob": 0.0148050212190738,
+          "logprob": -4.212788884192609,
+          "rank": 5
+        },
+        {
+          "token_id": 311,
+          "text": " to",
+          "logit": 19.503612518310547,
+          "prob": 0.008125567763705033,
+          "logprob": -4.812739674597882,
+          "rank": 6
+        },
+        {
+          "token_id": 892,
+          "text": " which",
+          "logit": 19.192323684692383,
+          "prob": 0.005951996864697334,
+          "logprob": -5.124028508216046,
+          "rank": 7
+        },
+        {
+          "token_id": 16626,
+          "text": " commonly",
+          "logit": 18.666303634643555,
+          "prob": 0.003517345974547793,
+          "logprob": -5.650048558264874,
+          "rank": 8
+        },
+        {
+          "token_id": 11537,
+          "text": " implemented",
+          "logit": 18.069557189941406,
+          "prob": 0.0019366511614256486,
+          "logprob": -6.246795002967023,
+          "rank": 9
+        }
+      ],
+      "entropy": 1.7522242893787385,
+      "rng_state": {
+        "bit_generator": "PCG64",
+        "state": 45622952943019519016089485487844936367,
+        "inc": 87136372517582989555478159403783844777,
+        "has_uint32": 0,
+        "uinteger": 0
+      },
+      "cfg": {
+        "temperature": 0.0,
+        "top_k": 40,
+        "top_p": 0.95,
+        "min_p": 0.05,
+        "seed": 0
+      },
+      "kv_blob_id": "0.0.r4:7",
+      "created_ms": 1797682698704.777,
+      "forced_token_id": null
+    }
+  ],
+  "edges": [
+    [
+      "n0001",
+      "n0002"
+    ],
+    [
+      "n0002",
+      "n0003"
+    ],
+    [
+      "n0003",
+      "n0004"
+    ]
+  ],
+  "active_node_id": "n0004"
+}

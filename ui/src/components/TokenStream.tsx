@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { fmtBits, fmtProb, heat, visible } from "../heat";
 import { useStore } from "../store";
 import type { NodeWire } from "../types";
@@ -23,6 +23,11 @@ export function TokenStream() {
     }
     return out.reverse();
   }, [byId, activeId]);
+
+  const endRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: "nearest" });
+  }, [path.length]);
 
   if (path.length === 0) {
     return (
@@ -59,6 +64,7 @@ export function TokenStream() {
           </div>
         );
       })}
+      <div ref={endRef} aria-hidden="true" />
     </div>
   );
 }

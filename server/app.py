@@ -373,7 +373,10 @@ def _summary(session: Session) -> dict:
     return {"session_id": session.session_id, "state": session.core.state,
             "nodes": session.node_count,
             "active_node_id": session.core.active_node_id,
-            "created_ms": session.created_ms}
+            "created_ms": session.created_ms,
+            "model_desc": session.model_desc, "n_ctx": session.n_ctx,
+            "n_seq_max": session.n_seq_max,
+            "capacity_per_branch": session.n_ctx // session.n_seq_max}
 
 
 def create_app(model_path: Path | str | None = None, max_sessions: int = 1,

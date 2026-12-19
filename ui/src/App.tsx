@@ -15,6 +15,18 @@ export default function App() {
   const trace = useStore((s) => s.trace);
   const open = session !== null || trace !== null;
 
+  // A reload should not orphan the session the server still holds: adopt it.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const found = await useStore.getState().reattach();
+      if (found && cancelled) useStore.getState().detach();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Keyboard: Space toggles play/pause, ArrowLeft/Right walks the active branch for
   // the inspector. Inputs keep their keys; a trace replay has no live socket so only
   // the arrows work there.
@@ -58,7 +70,7 @@ export default function App() {
       {!open ? (
         <NewSession />
       ) : (
-        <main className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_380px]">
+        <main className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[minmax(0,1fr)_380px] lg:overflow-hidden">
           <section className="flex min-h-0 flex-col">
             <div className="min-h-0 flex-1 overflow-auto border-b border-stone-800">
               <TokenStream />
@@ -68,7 +80,7 @@ export default function App() {
             </div>
             {session && <Controls />}
           </section>
-          <aside aria-label="token inspector" className="min-h-0 overflow-hidden border-l border-stone-800 bg-stone-900/40">
+          <aside aria-label="token inspector" className="min-h-0 overflow-hidden border-t border-stone-800 bg-stone-900/40 lg:border-t-0 lg:border-l">
             <Inspector />
           </aside>
         </main>

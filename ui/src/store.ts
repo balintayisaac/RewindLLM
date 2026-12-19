@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { api, ApiError, deleteSessionOnUnload, streamUrl } from "./api";
+import { api, ApiError, streamUrl } from "./api";
 import { fmtBytes } from "./heat";
 import type { Command, NodeWire, SessionInfo, Telemetry, DiffWire, TraceInfo, TreeWire, WireEvent } from "./types";
 
@@ -61,6 +61,8 @@ interface State {
   apply: (ev: WireEvent) => void;
   exportTrace: (format: "json" | "sqlite") => Promise<void>;
   resync: () => Promise<void>;
+  /** After a reload: adopt the session the server still holds, if there is exactly one. */
+  reattach: () => Promise<boolean>;
 }
 
 // Wire shapes as they arrive. Everything is optional because a malformed frame
@@ -274,6 +276,34 @@ export const useStore = create<State>()((set, get) => ({
         if (s) get().attach(s.session_id);
       }, delay);
     };
+  },
+
+  async reattach() {
+    if (get().session || get().trace || get().creating) return false;
+    try {
+      const { sessions } = await api.listSessions();
+      if (sessions.length !== 1) return false;
+      const info = await api.getSession(sessions[0].session_id);
+      if (get().session || get().trace) return false;
+      set({
+        session: info,
+        runState: info.state,
+        byId: {},
+        activeId: null,
+        selectedId: null,
+        follow: true,
+        lastSeq: -1,
+        telemetry: null,
+        fork: null,
+        exporting: null,
+        conn: "connecting",
+      });
+      get().attach(info.session_id);
+      await get().resync();
+      return true;
+    } catch {
+      return false;
+    }
   },
 
   async detach() {
@@ -642,8 +672,6 @@ export function childrenOf(byId: Record<string, NodeWire>, id: string): NodeWire
 // A closed tab cannot call detach(); the session would otherwise stay alive and
 // the server would refuse the next create. keepalive survives the unload.
 if (typeof window !== "undefined") {
-  window.addEventListener("pagehide", () => {
-    const s = useStore.getState().session;
-    if (s) deleteSessionOnUnload(s.session_id);
-  });
+  // A reload adopts the server session (reattach), so pagehide must not delete it.
+
 }

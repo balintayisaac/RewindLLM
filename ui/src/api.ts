@@ -77,6 +77,13 @@ export const api = {
   tree(id: string): Promise<TreeWire> {
     return rest<TreeWire>(`/sessions/${id}/tree`);
   },
+  /** Sessions live on the server; a reload can pick the one it still holds. */
+  listSessions(): Promise<{ sessions: SessionInfo[] }> {
+    return rest<{ sessions: SessionInfo[] }>("/sessions");
+  },
+  getSession(id: string): Promise<SessionInfo> {
+    return rest<SessionInfo>(`/sessions/${id}`);
+  },
   exportTrace(id: string, format: "json" | "sqlite") {
     return rest<{ path: string; format: string; bytes: number; rows: Record<string, number> | null }>(
       `/sessions/${id}/export`,

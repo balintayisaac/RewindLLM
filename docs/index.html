@@ -91,7 +91,12 @@
 <section class="wrap">
   <h2>Try it in two minutes</h2>
   <p class="sub">One 644 MiB GGUF and one 12 MB llama.cpp bundle, pinned by sha256.</p>
-<pre><span class="c"># Python 3.14, uv, node 22, gcc</span>
+<pre><span class="c"># easiest: install the package and fetch the pinned runtime + model</span>
+pip install rewindllm-cli
+bash scripts/fetch_llama.sh &amp;&amp; bash scripts/fetch_model.sh   <span class="c"># or: make llama model</span>
+rewindllm run --prompt "A list of three fruits is:" -n 8 --out trace.json
+
+<span class="c"># from source (Python 3.14, uv, node 22, gcc) — also runs the UI</span>
 git clone https://github.com/balintayisaac/RewindLLM &amp;&amp; cd RewindLLM
 make all        <span class="c"># setup · fetch llama.cpp b6500 · fetch model · build UI</span>
 make demo       <span class="c"># serves http://127.0.0.1:8000</span>

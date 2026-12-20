@@ -14,7 +14,7 @@ inputs:
   version:
     description: "rewindllm-cli version to install from PyPI"
     required: false
-    default: "0.2.0"
+    default: "0.3.0"
 runs:
   using: "composite"
   steps:

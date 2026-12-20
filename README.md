@@ -172,7 +172,7 @@ def test_generation_did_not_drift(rewindllm):
 **GitHub Action** — replay one or more saved traces and fail the job on any changed token:
 
 ```yaml
-- uses: balintayisaac/RewindLLM@v0.2.0
+- uses: balintayisaac/RewindLLM@v0.3.0
   with:
     traces: traces/greeting.json traces/refusal.sqlite
 ```

@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.3.0] — 2026-12-20
+
 ### Added
 
 - **`rewindllm setup`** — `pip install rewindllm-cli` is now a complete install: one command fetches the sha256-pinned llama.cpp b6500 runtime and the 644 MiB test GGUF into `~/.rewindllm` (`REWINDLLM_HOME` to move it), and the library finds them without any environment variables. `--lib-only` / `--model-only` skip half.

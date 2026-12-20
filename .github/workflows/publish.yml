@@ -1,8 +1,11 @@
 name: publish
 
-# Publishing uses PyPI Trusted Publishing (OIDC): no API token is stored in this repo.
-# One-time setup on PyPI: Your projects -> Publishing -> Add a new pending publisher
-#   owner: balintayisaac, repository: RewindLLM, workflow: publish.yml, environment: pypi
+# Publishing uploads with the PyPI API token stored in the repo secret PYPI_API_TOKEN
+# (set 2026-12-20). PyPI has no API for creating a Trusted Publisher — that is a web-form
+# setting on pypi.org — so token auth is the automatable path. To switch to OIDC later:
+# add the pending publisher on PyPI (owner balintayisaac / repo RewindLLM / workflow
+# publish.yml / environment pypi), then restore `id-token: write` + `environment: pypi`
+# and drop `password:` below.
 on:
   release:
     types: [published]
@@ -31,12 +34,12 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write
+    permissions: {}
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
